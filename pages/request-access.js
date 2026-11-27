@@ -21,13 +21,18 @@ function Choices({ name, label, values }) {
 }
 function Logo() { return <Link href="/" className="nx-brand"><Image unoptimized src="/naxus-mark.svg" alt="" width="24" height="24"/>NAXUS</Link>; }
 export default function RequestAccess() {
- const [sent, setSent] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState(''), [token, setToken] = useState(''), [ready, setReady] = useState(false);
+ const [sent, setSent] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState(''), [token, setToken] = useState(''), [ready, setReady] = useState(false), [verifying, setVerifying] = useState(false);
  const container = useRef(null), widget = useRef(null);
  useEffect(() => {
   if (!ready || sent || !container.current || !window.turnstile) return;
-  widget.current = window.turnstile.render(container.current, { sitekey: SITEKEY, action: 'access_request', theme: 'dark', size: 'flexible', callback: setToken, 'expired-callback': () => setToken(''), 'error-callback': () => { setToken(''); setError('Verification could not load. Please retry or email info@naxusai.com.'); } });
+  widget.current = window.turnstile.render(container.current, { sitekey: SITEKEY, action: 'access_request', theme: 'dark', size: 'flexible', execution: 'execute', appearance: 'execute', 'refresh-expired': 'manual', 'refresh-timeout': 'manual', callback: value => { setToken(value); setVerifying(false); }, 'expired-callback': () => { setToken(''); setVerifying(false); }, 'timeout-callback': () => { setToken(''); setVerifying(false); setError('Verification timed out. Please try again.'); }, 'error-callback': () => { setToken(''); setVerifying(false); setError('Verification could not load. Please retry or email info@naxusai.com.'); } });
   return () => { if (widget.current !== null) window.turnstile?.remove(widget.current); widget.current = null; };
  }, [ready, sent]);
+ function startVerification() {
+  if (widget.current === null || !window.turnstile) return;
+  setError(''); setToken(''); setVerifying(true);
+  window.turnstile.execute(widget.current);
+ }
  async function submit(event) {
   event.preventDefault(); setError('');
   const data = new FormData(event.currentTarget);
@@ -42,7 +47,7 @@ export default function RequestAccess() {
    if (!response.ok) { const result = await response.json().catch(() => ({})); throw new Error(result.error || 'Unable to send your request. Please try again.'); }
    setSent(true); window.scrollTo({ top: 0, behavior: 'smooth' });
   } catch (err) { setError(err.name === 'TimeoutError' ? 'The request timed out. Please try again.' : err.message || 'Unable to send your request. Please try again.'); }
-  finally { setBusy(false); setToken(''); if (widget.current !== null) window.turnstile?.reset(widget.current); }
+  finally { setBusy(false); setToken(''); setVerifying(false); if (widget.current !== null) window.turnstile?.reset(widget.current); }
  }
  return <><Head><title>Request access to Naxus</title><meta name="description" content="Request invite-only access to Naxus autonomous AI pentesting."/></Head><Script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" onReady={() => setReady(true)} onError={() => setError('Security verification could not load. Please reload or email info@naxusai.com.')} strategy="afterInteractive"/>
  <div className="nx-request"><header><Logo/><div><Link href="/">← Back to site</Link><a className="nx-ghost" href="https://dashboard.naxusai.com/auth/login">Log in</a></div></header>
@@ -53,6 +58,6 @@ export default function RequestAccess() {
  <fieldset><legend>03 · EXPECTED USE</legend><div className="nx-form-stack"><fieldset><legend className="nx-label">What do you want Naxus to test? (pick all that apply)</legend><div className="nx-fields">{services.map(([id,title,description]) => <label className="nx-check" key={id}><input type="checkbox" name="services" value={id} defaultChecked={id === 'code'}/><span>{title}<small>{description}</small></span></label>)}</div></fieldset><Field name="scope" label="Approximate scope" placeholder="e.g. 40 repos, 3 web apps, 1 Android + 1 iOS app, ~200 domains"/><Field name="goals" label="What do you want to achieve?" type="textarea" placeholder="e.g. Replace our yearly pentest with continuous testing, find zero-days before a big release, monitor every PR on our core repos…"/><Choices name="frequency" label="Expected frequency" values={['One-off assessment','Quarterly','Monthly','Weekly','Continuous (every commit / PR)']}/></div></fieldset>
  <fieldset><legend>04 · BUDGET &amp; TIMING</legend><div className="nx-form-stack"><Choices name="budget" label="Annual budget for this" values={['Under $10k','$10k – $50k','$50k – $150k','$150k+','Not sure yet']}/><Choices name="timeline" label="When do you want to start?" values={['As soon as possible','Within a month','This quarter','Just exploring']}/><Field name="source" label="How did you hear about Naxus?" options={['HackTricks','HackTricks Training','Discord','LinkedIn / X','Conference or talk','Colleague or referral','Search','Other']} optional/></div></fieldset>
  <div className="nx-honeypot" aria-hidden="true"><label>Leave empty<input name="website_confirm" tabIndex={-1} autoComplete="off"/></label></div>
- <div className="nx-form-footer"><label className="nx-check"><input type="checkbox" name="authorized" required/><span>I confirm my organization owns the assets I plan to test, or has written authorization from their owner to test them.</span></label><div ref={container}/><p role="alert" className="nx-error">{error}</p><div className="nx-submit"><small>By sending this form you agree to the Naxus <a href="https://docs.naxusai.com/privacy-policy">Privacy Policy</a>.</small><button type="submit" className="nx-primary" disabled={busy || !token}>{busy ? 'Sending…' : 'Request access'}</button></div></div>
+ <div className="nx-form-footer"><label className="nx-check"><input type="checkbox" name="authorized" required/><span>I confirm my organization owns the assets I plan to test, or has written authorization from their owner to test them.</span></label><button type="button" className="nx-ghost" onClick={startVerification} disabled={!ready || verifying || busy || !!token}>{verifying ? 'Verifying…' : token ? 'Verified' : 'Verify I’m human'}</button><div ref={container}/><p role="alert" className="nx-error">{error}</p><div className="nx-submit"><small>By sending this form you agree to the Naxus <a href="https://docs.naxusai.com/privacy-policy">Privacy Policy</a>.</small><button type="submit" className="nx-primary" disabled={busy || !token}>{busy ? 'Sending…' : 'Request access'}</button></div></div>
  </form>}</section></main></div></>;
 }

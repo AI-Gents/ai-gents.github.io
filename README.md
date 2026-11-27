@@ -16,6 +16,9 @@ in AWS Secrets Manager `naxus/landing/turnstile`, never in this repository or a
 `NEXT_PUBLIC_*` variable. The server validates success, action and production
 hostname before emailing all fields to `info@naxusai.com`, with the requester's
 email as Reply-To. Failed submissions retain the form and reset the CAPTCHA.
+Turnstile runs only after the visitor clicks "Verify I’m human"; each submission
+still requires a fresh token. Managed Turnstile may complete without a second
+checkbox interaction, since Cloudflare decides whether one is needed.
 
 Run `npm ci`, `npm run build`, then `npx --no-install next export`. Preview
 `out/` using a static HTTP server and check `/` and `/request-access/` at both
