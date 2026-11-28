@@ -10,7 +10,7 @@ The site remains statically exported to GitHub Pages, including the
 `/request-access/` directory route. Do not add a Next.js API handler for this form.
 
 The form posts to `https://contact.naxusai.com/access-requests`, deployed by
-`AI-Gents/Infra` (`landing_contact.tf`). The existing Turnstile widget sitekey is
+`Axcalon/Infra` (`landing_contact.tf`). The existing Turnstile widget sitekey is
 `0x4AAAAAAF03PSpnBuhgq60_`, with action `access_request`. Its secret belongs only
 in AWS Secrets Manager `naxus/landing/turnstile`, never in this repository or a
 `NEXT_PUBLIC_*` variable. The server validates success, action and production
