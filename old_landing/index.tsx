@@ -46,7 +46,7 @@ const Home: NextPage = () => {
   return (
     <Box>
       <SEO
-        title="Naxus - Offensive AI for code and infrastructure"
+        title="Axcalon - Offensive AI for code and infrastructure"
         description="Mythos-style autonomous security testing that finds zero-days in code and infrastructure with static and dynamic validation."
       />
       <Box>
@@ -85,7 +85,7 @@ const HeroSection: React.FC = () => {
             }
             description={
               <FallInPlace delay={0.4} fontWeight="medium">
-                Naxus delivers Mythos-style autonomous offensive security at a
+                Axcalon delivers Mythos-style autonomous offensive security at a
                 more accessible cost: static and dynamic AI agents hunt real
                 vulnerabilities, validate exploitability, and surface zero-days
                 with zero false-positive noise.
@@ -164,10 +164,10 @@ const HighlightsSection = () => {
             _dark={{ color: "gray.200" }}
             textAlign="center"
           >
-            What is Naxus?
+            What is Axcalon?
           </Text> */}
           <Text fontSize="6xl" fontWeight="bold" textAlign="center">
-            What is Naxus?
+            What is Axcalon?
           </Text>
         </Container>
       </Flex>
@@ -179,7 +179,7 @@ const HighlightsSection = () => {
         >
           <VStack alignItems="flex-start" spacing="8">
             <Text color="muted" fontSize="xl">
-              Naxus goes beyond passive scanning. It runs an offensive
+              Axcalon goes beyond passive scanning. It runs an offensive
               vulnerability lifecycle across code and infrastructure, from
               attack-surface discovery to exploitability validation and
               remediation guidance. The goal is simple: report only issues that
@@ -210,7 +210,7 @@ const HighlightsSection = () => {
         </Box>
         <HighlightsItem colSpan={[1, null, 2]} title="Offensive Attack Path Discovery ">
           <Text color="muted" fontSize="lg">
-            See your systems the way an attacker would. Naxus maps attack paths
+            See your systems the way an attacker would. Axcalon maps attack paths
             across repositories, services, exposed assets, dependencies, and
             infrastructure logic, then pushes deeper to find the bugs that
             normal SAST and cloud posture tools miss. It is built for teams that
@@ -221,7 +221,7 @@ const HighlightsSection = () => {
 
         <HighlightsItem colSpan={[1, null, 2]} title="Static + Dynamic Validation ">
           <Text color="muted" fontSize="lg">
-            Naxus combines static code analysis with dynamic execution and
+            Axcalon combines static code analysis with dynamic execution and
             agent-based verification. It understands relationships, behavior,
             reachable flows, and infrastructure context, then validates whether
             a finding can actually be exploited. More signal, more zero-days,
@@ -259,7 +259,7 @@ const FeaturesSection = () => {
       }
       description={
         <>
-          Naxus brings autonomous offensive AI into your development and
+          Axcalon brings autonomous offensive AI into your development and
           infrastructure workflow, finding exploitable vulnerabilities and
           zero-days before attackers do.
         </>
@@ -332,7 +332,7 @@ const ContactSection = () => {
   const onSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
 
-    const subject = encodeURIComponent("Naxus contact request");
+    const subject = encodeURIComponent("Axcalon contact request");
     const body = encodeURIComponent(
       [
         `Name: ${name}`,
@@ -357,7 +357,7 @@ const ContactSection = () => {
               lineHeight="short"
               fontSize={["2xl", null, "4xl"]}
             >
-              Talk to Naxus
+              Talk to Axcalon
             </Heading>
             <Text color="gray.300" fontSize="xl">
               Send us your repository, infrastructure scope, or offensive

@@ -1,4 +1,5 @@
 import Head from 'next/head';
+import Image from 'next/image';
 import { Fragment, useState } from 'react';
 import { useTypewriter } from '../hooks/use-typewriter';
 import { domain, landingHost } from '../data/landing-domains';
@@ -67,12 +68,12 @@ export default function Landing() {
         { t: 'Offensive scanning', d: 'Continuously hunts exploitable weaknesses across code, dependencies, web apps, mobile apps, services and infrastructure.', c: red },
         { t: 'Zero-day discovery', d: 'Finds unknown vulnerabilities with deep reasoning and attack-path analysis.', c: red },
         { t: 'Zero false positives', d: 'Static plus dynamic validation proves real impact before anything is reported.', c: red },
-        { t: 'Fits your workflow', d: 'Connects to GitHub, CI/CD and the Naxus API, with offensive checks wherever you build.', c: cy },
+        { t: 'Fits your workflow', d: 'Connects to GitHub, CI/CD and the Axcalon API, with offensive checks wherever you build.', c: cy },
         { t: 'Red Team Mode', d: 'Lets agents go further on critical paths when you want an attacker\'s full effort.', c: cy },
         { t: 'Mythos style… but better', d: 'Comparable autonomous zero-day hunting with faster runs, sharper code-graph reasoning and pricing built for real teams.', c: cy },
       ],
     };})();
- return <><Head><title>Naxus · Autonomous AI pentesting for code, perimeter, web and mobile apps</title><meta name="description" content="Invite-only AI agents that find zero-days in your code, red-team your external attack surface, and pentest your web and mobile apps, with a PoC and fix for every finding."/><link rel="canonical" href={`https://${landingHost}/`}/></Head>
+ return <><Head><title>Axcalon · Autonomous AI pentesting for code, perimeter, web and mobile apps</title><meta name="description" content="Invite-only AI agents that find zero-days in your code, red-team your external attack surface, and pentest your web and mobile apps, with a PoC and fix for every finding."/><link rel="canonical" href={`https://${landingHost}/`}/></Head>
 
 
 <div style={{"position": "relative", "minHeight": "100vh", "overflow": "hidden", "backgroundColor": "#06080c", "backgroundImage": "linear-gradient(rgba(255,255,255,0.025) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,0.025) 1px,transparent 1px)", "backgroundSize": "44px 44px"}}>
@@ -91,8 +92,8 @@ export default function Landing() {
     <header className={menu ? "nx-nav open" : "nx-nav"} style={{"position": "sticky", "top": "0", "zIndex": "5", "padding": "14px 24px", "display": "flex", "justifyContent": "center"}}>
       <button className="nx-menu" aria-expanded={menu} onClick={() => setMenu(!menu)}>Menu</button><div style={{"width": "100%", "maxWidth": "1180px", "display": "flex", "alignItems": "center", "justifyContent": "space-between", "gap": "20px", "flexWrap": "wrap", "padding": "10px 12px 10px 18px", "borderRadius": "16px", "background": "rgba(10,14,20,0.55)", "backdropFilter": "blur(22px) saturate(150%)", "border": "1px solid rgba(255,255,255,0.08)", "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.05)"}}>
         <a href={"#home"} style={{"display": "flex", "alignItems": "center", "gap": "11px", "color": "#E6ECF4"}}>
-          <svg width={"24"} height={"24"} viewBox={"0 0 32 32"} style={{"filter": "drop-shadow(0 0 6px rgba(75,240,192,0.6))"}}><polygon points={"16,3 29,16 16,29 3,16"} fill={"#020504"} stroke={"#4BF0C0"} strokeWidth={"2.4"} strokeLinejoin={"miter"}></polygon></svg>
-          <span style={{"fontFamily": "'Geist Mono',monospace", "fontWeight": "500", "letterSpacing": "0.28em", "fontSize": "14px"}}>NAXUS</span>
+          <Image unoptimized src="/axcalon-icon.png" alt="" width={24} height={24} />
+          <span style={{"fontFamily": "'Geist Mono',monospace", "fontWeight": "500", "letterSpacing": "0.28em", "fontSize": "14px"}}>AXCALON</span>
         </a>
         <nav style={{"display": "flex", "alignItems": "center", "gap": "6px", "flexWrap": "wrap", "fontSize": "13.5px"}}>
           <a href={"#code"} style={{"padding": "8px 12px", "borderRadius": "9px", "color": "rgba(230,236,244,0.7)"}} className="nx-hover-0">Code</a>
@@ -113,12 +114,12 @@ export default function Landing() {
       <section style={{"width": "100%", "maxWidth": "1180px", "padding": "72px 0 56px", "display": "flex", "flexDirection": "column", "alignItems": "center", "gap": "26px", "textAlign": "center"}}>
         <span style={{"display": "inline-flex", "alignItems": "center", "gap": "8px", "padding": "6px 12px", "borderRadius": "999px", "fontFamily": "'Geist Mono',monospace", "fontSize": "11px", "letterSpacing": "0.14em", "color": "#4BF0C0", "background": "rgba(75,240,192,0.08)", "border": "1px solid rgba(75,240,192,0.3)"}}><span style={{"width": "6px", "height": "6px", "borderRadius": "50%", "background": "#4BF0C0", "boxShadow": "0 0 8px #4BF0C0", "animation": "nxpulse 1.8s ease-in-out infinite"}}></span>AUTONOMOUS OFFENSIVE AI · INVITE ONLY</span>
         <h1 style={{"margin": "0", "maxWidth": "960px", "fontSize": "clamp(40px,6.2vw,72px)", "lineHeight": "1.04", "fontWeight": "500", "letterSpacing": "-0.035em", "textWrap": "balance"}}>AI agents that hack <span style={{"color": "#4BF0C0", "textShadow": "0 0 40px rgba(75,240,192,0.35)"}}>your code, your perimeter, your web and mobile apps.</span></h1>
-        <p style={{"margin": "0", "maxWidth": "660px", "fontSize": "18px", "lineHeight": "1.55", "color": "rgba(230,236,244,0.62)", "textWrap": "pretty"}}>Mythos-style autonomous pentesting at a better cost. Naxus finds zero-days, exploits them and proves every finding with a PoC and a fix.</p>
+        <p style={{"margin": "0", "maxWidth": "660px", "fontSize": "18px", "lineHeight": "1.55", "color": "rgba(230,236,244,0.62)", "textWrap": "pretty"}}>Mythos-style autonomous pentesting at a better cost. Axcalon finds zero-days, exploits them and proves every finding with a PoC and a fix.</p>
         <div style={{"display": "flex", "gap": "12px", "flexWrap": "wrap", "justifyContent": "center"}}>
           <a href={"/request-access/"} style={{"padding": "14px 24px", "borderRadius": "12px", "fontWeight": "500", "fontSize": "15px", "color": "#04070a", "background": "#4BF0C0", "boxShadow": "0 0 34px -6px rgba(75,240,192,0.7)"}} className="nx-hover-8">Request access</a>
           <a href={`https://dashboard.${domain}/auth/login`} style={{"padding": "14px 24px", "borderRadius": "12px", "fontWeight": "500", "fontSize": "15px", "color": "#E6ECF4", "background": "rgba(255,255,255,0.05)", "border": "1px solid rgba(255,255,255,0.12)", "backdropFilter": "blur(12px)"}} className="nx-hover-9">Log in</a>
         </div>
-        <span style={{"marginTop": "-12px", "fontSize": "13px", "color": "rgba(230,236,244,0.5)"}}>Naxus is available to approved teams only. Tell us what you want tested and we&apos;ll review your request.</span>
+        <span style={{"marginTop": "-12px", "fontSize": "13px", "color": "rgba(230,236,244,0.5)"}}>Axcalon is available to approved teams only. Tell us what you want tested and we&apos;ll review your request.</span>
         <div style={{"display": "flex", "gap": "8px", "flexWrap": "wrap", "justifyContent": "center", "fontFamily": "'Geist Mono',monospace", "fontSize": "12px"}}>
           <a href={"#code"} style={{"display": "inline-flex", "alignItems": "center", "gap": "8px", "padding": "8px 13px", "borderRadius": "10px", "color": "rgba(230,236,244,0.8)", "background": "rgba(255,255,255,0.04)", "border": "1px solid rgba(255,255,255,0.1)"}} className="nx-hover-10"><span style={{"color": "#4BF0C0"}}>01</span>Code 0-days + PR monitoring</a>
           <a href={"#external"} style={{"display": "inline-flex", "alignItems": "center", "gap": "8px", "padding": "8px 13px", "borderRadius": "10px", "color": "rgba(230,236,244,0.8)", "background": "rgba(255,255,255,0.04)", "border": "1px solid rgba(255,255,255,0.1)"}} className="nx-hover-11"><span style={{"color": "#4BF0C0"}}>02</span>External attack surface red team</a>
@@ -166,9 +167,9 @@ export default function Landing() {
       
       <section id={"platform"} style={{"width": "100%", "maxWidth": "1180px", "padding": "110px 0 0", "display": "flex", "flexDirection": "column", "gap": "36px"}}>
         <div style={{"display": "flex", "flexDirection": "column", "gap": "12px", "maxWidth": "720px"}}>
-          <span style={{"fontFamily": "'Geist Mono',monospace", "fontSize": "11px", "letterSpacing": "0.16em", "color": "#4BF0C0"}}>WHAT NAXUS DOES · FOUR SERVICES</span>
+          <span style={{"fontFamily": "'Geist Mono',monospace", "fontSize": "11px", "letterSpacing": "0.16em", "color": "#4BF0C0"}}>WHAT AXCALON DOES · FOUR SERVICES</span>
           <h2 style={{"margin": "0", "fontSize": "clamp(30px,4vw,46px)", "lineHeight": "1.08", "fontWeight": "500", "letterSpacing": "-0.03em", "textWrap": "balance"}}>Pick what you want hacked.</h2>
-          <p style={{"margin": "0", "fontSize": "16px", "lineHeight": "1.6", "color": "rgba(230,236,244,0.6)", "textWrap": "pretty"}}>Give Naxus a repository, a company name, a URL or a mobile app. It runs a full offensive assessment and reports only what it proved exploitable.</p>
+          <p style={{"margin": "0", "fontSize": "16px", "lineHeight": "1.6", "color": "rgba(230,236,244,0.6)", "textWrap": "pretty"}}>Give Axcalon a repository, a company name, a URL or a mobile app. It runs a full offensive assessment and reports only what it proved exploitable.</p>
         </div>
         <div style={{"display": "grid", "gridTemplateColumns": "repeat(auto-fit,minmax(260px,1fr))", "gap": "14px"}}>
           {services.map((s, index) => <Fragment key={index}>
@@ -192,7 +193,7 @@ export default function Landing() {
         <div style={{"display": "flex", "flexDirection": "column", "gap": "12px", "maxWidth": "760px"}}>
           <span style={{"fontFamily": "'Geist Mono',monospace", "fontSize": "11px", "letterSpacing": "0.16em", "color": "#4BF0C0"}}>01 · CODE SCANNING</span>
           <h2 style={{"margin": "0", "fontSize": "clamp(30px,4vw,46px)", "lineHeight": "1.08", "fontWeight": "500", "letterSpacing": "-0.03em", "textWrap": "balance"}}>Hunt zero-days in your code. Then watch every commit and PR.</h2>
-          <p style={{"margin": "0", "fontSize": "16px", "lineHeight": "1.6", "color": "rgba(230,236,244,0.6)", "textWrap": "pretty"}}>Connect GitHub or upload a ZIP. A full scan builds a code graph and hunts unknown vulnerabilities from every entry point. After that, Naxus keeps watching: each new commit and pull request is checked before it ships.</p>
+          <p style={{"margin": "0", "fontSize": "16px", "lineHeight": "1.6", "color": "rgba(230,236,244,0.6)", "textWrap": "pretty"}}>Connect GitHub or upload a ZIP. A full scan builds a code graph and hunts unknown vulnerabilities from every entry point. After that, Axcalon keeps watching: each new commit and pull request is checked before it ships.</p>
         </div>
         <div style={{"display": "grid", "gridTemplateColumns": "repeat(auto-fit,minmax(340px,1fr))", "gap": "16px"}}>
           <div style={{"padding": "22px", "borderRadius": "20px", "display": "flex", "flexDirection": "column", "gap": "14px", "background": "linear-gradient(180deg,rgba(255,255,255,0.05),rgba(255,255,255,0.018))", "backdropFilter": "blur(22px)", "border": "1px solid rgba(255,255,255,0.08)", "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.06)"}}>
@@ -233,7 +234,7 @@ export default function Landing() {
       <section id={"external"} style={{"width": "100%", "maxWidth": "1180px", "padding": "120px 0 0", "display": "flex", "flexDirection": "column", "gap": "36px"}}>
         <div style={{"display": "flex", "flexDirection": "column", "gap": "12px", "maxWidth": "760px"}}>
           <span style={{"fontFamily": "'Geist Mono',monospace", "fontSize": "11px", "letterSpacing": "0.16em", "color": "#4BF0C0"}}>02 · EXTERNAL ATTACK SURFACE RED TEAM</span>
-          <h2 style={{"margin": "0", "fontSize": "clamp(30px,4vw,46px)", "lineHeight": "1.08", "fontWeight": "500", "letterSpacing": "-0.03em", "textWrap": "balance"}}>Type a company name. Naxus finds everything it owns, then breaks in.</h2>
+          <h2 style={{"margin": "0", "fontSize": "clamp(30px,4vw,46px)", "lineHeight": "1.08", "fontWeight": "500", "letterSpacing": "-0.03em", "textWrap": "balance"}}>Type a company name. Axcalon finds everything it owns, then breaks in.</h2>
           <p style={{"margin": "0", "fontSize": "16px", "lineHeight": "1.6", "color": "rgba(230,236,244,0.6)", "textWrap": "pretty"}}>A full external blackbox, from recon to exploitation. Research agents map what the organization owns and prove ownership with sources. Then attack agents go after all of it: leaked secrets, exposed network services, misconfigurations and every web application they find.</p>
         </div>
 
@@ -427,7 +428,7 @@ export default function Landing() {
             </div>
           </article>
           <article style={{"padding": "26px", "borderRadius": "20px", "display": "flex", "flexDirection": "column", "gap": "18px", "background": "linear-gradient(180deg,rgba(255,255,255,0.05),rgba(255,255,255,0.018))", "backdropFilter": "blur(22px)", "border": "1px solid rgba(255,255,255,0.08)", "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.06)"}}>
-            <div style={{"display": "flex", "flexDirection": "column", "gap": "8px"}}><span style={{"fontFamily": "'Geist Mono',monospace", "fontSize": "10.5px", "letterSpacing": "0.12em", "color": "#ff9a9a"}}>CODE-GRAPH INTELLIGENCE</span><h3 style={{"margin": "0", "fontSize": "22px", "fontWeight": "500", "letterSpacing": "-0.015em"}}>Code graphs make it sharper and faster.</h3><p style={{"margin": "0", "fontSize": "14px", "lineHeight": "1.6", "color": "rgba(230,236,244,0.6)", "textWrap": "pretty"}}>Naxus builds a graph of functions, calls, data flows and dependencies, so agents reason about real reachability.</p></div>
+            <div style={{"display": "flex", "flexDirection": "column", "gap": "8px"}}><span style={{"fontFamily": "'Geist Mono',monospace", "fontSize": "10.5px", "letterSpacing": "0.12em", "color": "#ff9a9a"}}>CODE-GRAPH INTELLIGENCE</span><h3 style={{"margin": "0", "fontSize": "22px", "fontWeight": "500", "letterSpacing": "-0.015em"}}>Code graphs make it sharper and faster.</h3><p style={{"margin": "0", "fontSize": "14px", "lineHeight": "1.6", "color": "rgba(230,236,244,0.6)", "textWrap": "pretty"}}>Axcalon builds a graph of functions, calls, data flows and dependencies, so agents reason about real reachability.</p></div>
             <div style={{"marginTop": "auto", "padding": "12px", "borderRadius": "14px", "background": "rgba(0,0,0,0.3)", "border": "1px solid rgba(255,255,255,0.06)"}}>
               <svg viewBox={"0 0 360 120"} style={{"display": "block", "width": "100%", "height": "auto"}}><g stroke={"rgba(75,240,192,0.5)"} strokeWidth={"1.2"} fill={"none"}><path d={"M30,60 L110,26"}></path><path d={"M30,60 L110,94"}></path><path d={"M110,26 L200,50"}></path><path d={"M110,94 L200,50"}></path><path d={"M110,94 L200,104"}></path><path d={"M200,50 L290,34"}></path><path d={"M200,104 L290,84"}></path></g><path d={"M200,50 L290,84"} stroke={"#ff6b6b"} strokeWidth={"1.6"}></path><circle cx={"30"} cy={"60"} r={"5"} fill={"#4BF0C0"}></circle><circle cx={"110"} cy={"26"} r={"4"} fill={"#E6ECF4"}></circle><circle cx={"110"} cy={"94"} r={"4"} fill={"#E6ECF4"}></circle><circle cx={"200"} cy={"50"} r={"4"} fill={"#E6ECF4"}></circle><circle cx={"200"} cy={"104"} r={"4"} fill={"#E6ECF4"}></circle><circle cx={"290"} cy={"34"} r={"4"} fill={"#4BF0C0"}></circle><circle cx={"290"} cy={"84"} r={"6"} fill={"#ff6b6b"} style={{"filter": "drop-shadow(0 0 6px #ff6b6b)"}}></circle></svg>
             </div>
@@ -451,7 +452,7 @@ export default function Landing() {
         <div style={{"position": "relative", "overflow": "hidden", "padding": "64px 32px", "borderRadius": "26px", "display": "flex", "flexDirection": "column", "alignItems": "center", "gap": "20px", "textAlign": "center", "background": "linear-gradient(180deg,rgba(75,240,192,0.09),rgba(255,255,255,0.02))", "backdropFilter": "blur(24px)", "border": "1px solid rgba(75,240,192,0.28)", "boxShadow": "inset 0 1px 0 rgba(255,255,255,0.08),0 0 100px -40px rgba(75,240,192,0.6)"}}>
           <svg width={"56"} height={"56"} viewBox={"0 0 32 32"} style={{"filter": "drop-shadow(0 0 12px rgba(75,240,192,0.7))"}}><polygon points={"16,3 29,16 16,29 3,16"} fill={"#020504"} stroke={"#4BF0C0"} strokeWidth={"1.6"} strokeLinejoin={"miter"}></polygon></svg>
           <h2 style={{"margin": "0", "fontSize": "clamp(30px,4.4vw,52px)", "lineHeight": "1.08", "fontWeight": "500", "letterSpacing": "-0.03em"}}>Find your vulnerabilities<br />before they <span style={{"color": "#4BF0C0", "whiteSpace": "nowrap"}}>{typed}<span style={{"display": "inline-block", "width": "0.08em", "height": "0.9em", "marginLeft": "3px", "verticalAlign": "-0.08em", "background": "#4BF0C0", "animation": "nxblink 1s steps(1) infinite"}}></span></span></h2>
-          <p style={{"margin": "0", "maxWidth": "560px", "fontSize": "16px", "lineHeight": "1.6", "color": "rgba(230,236,244,0.62)", "textWrap": "pretty"}}>Naxus is invite-only. Request access and tell us what you want tested: a repository, your company, a web app or a mobile app. Once approved, you can launch scans yourself.</p>
+          <p style={{"margin": "0", "maxWidth": "560px", "fontSize": "16px", "lineHeight": "1.6", "color": "rgba(230,236,244,0.62)", "textWrap": "pretty"}}>Axcalon is invite-only. Request access and tell us what you want tested: a repository, your company, a web app or a mobile app. Once approved, you can launch scans yourself.</p>
           <div style={{"display": "flex", "gap": "12px", "flexWrap": "wrap", "justifyContent": "center"}}>
             <a href={"/request-access/"} style={{"padding": "14px 24px", "borderRadius": "12px", "fontWeight": "500", "fontSize": "15px", "color": "#04070a", "background": "#4BF0C0", "boxShadow": "0 0 34px -6px rgba(75,240,192,0.7)"}} className="nx-hover-16">Request access</a>
             <a href={`https://dashboard.${domain}/auth/login`} style={{"padding": "14px 24px", "borderRadius": "12px", "fontWeight": "500", "fontSize": "15px", "color": "#E6ECF4", "background": "rgba(255,255,255,0.05)", "border": "1px solid rgba(255,255,255,0.12)"}} className="nx-hover-17">Log in</a>
@@ -463,8 +464,8 @@ export default function Landing() {
     <footer style={{"padding": "0 24px 40px", "display": "flex", "justifyContent": "center"}}>
       <div style={{"width": "100%", "maxWidth": "1180px", "paddingTop": "24px", "borderTop": "1px solid rgba(255,255,255,0.07)", "display": "flex", "justifyContent": "space-between", "alignItems": "center", "gap": "16px", "flexWrap": "wrap"}}>
         <div style={{"display": "flex", "alignItems": "center", "gap": "12px"}}>
-          <svg width={"20"} height={"20"} viewBox={"0 0 32 32"}><polygon points={"16,3 29,16 16,29 3,16"} fill={"#020504"} stroke={"#4BF0C0"} strokeWidth={"2.6"} strokeLinejoin={"miter"}></polygon></svg>
-          <span style={{"fontFamily": "'Geist Mono',monospace", "fontSize": "12px", "letterSpacing": "0.2em"}}>NAXUS</span>
+          <Image unoptimized src="/axcalon-icon.png" alt="" width={20} height={20} />
+          <span style={{"fontFamily": "'Geist Mono',monospace", "fontSize": "12px", "letterSpacing": "0.2em"}}>AXCALON</span>
           <span style={{"fontFamily": "'Geist Mono',monospace", "fontSize": "11.5px", "color": "rgba(230,236,244,0.4)"}}>© 2026 · All rights reserved</span>
         </div>
         <nav style={{"display": "flex", "gap": "20px", "flexWrap": "wrap", "fontSize": "13px"}}>
