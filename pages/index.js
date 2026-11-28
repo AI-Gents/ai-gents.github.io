@@ -1,6 +1,7 @@
 import Head from 'next/head';
 import { Fragment, useState } from 'react';
 import { useTypewriter } from '../hooks/use-typewriter';
+import { domain, landingHost } from '../data/landing-domains';
 
 export default function Landing() {
  const typed = useTypewriter(['are exploited.', 'become incidents.', 'reach production.', 'escape your perimeter.', 'find you.', "become someone else's 0-day."]);
@@ -71,7 +72,7 @@ export default function Landing() {
         { t: 'Mythos style… but better', d: 'Comparable autonomous zero-day hunting with faster runs, sharper code-graph reasoning and pricing built for real teams.', c: cy },
       ],
     };})();
- return <><Head><title>Naxus · Autonomous AI pentesting for code, perimeter, web and mobile apps</title><meta name="description" content="Invite-only AI agents that find zero-days in your code, red-team your external attack surface, and pentest your web and mobile apps, with a PoC and fix for every finding."/><link rel="canonical" href="https://www.naxusai.com/"/></Head>
+ return <><Head><title>Naxus · Autonomous AI pentesting for code, perimeter, web and mobile apps</title><meta name="description" content="Invite-only AI agents that find zero-days in your code, red-team your external attack surface, and pentest your web and mobile apps, with a PoC and fix for every finding."/><link rel="canonical" href={`https://${landingHost}/`}/></Head>
 
 
 <div style={{"position": "relative", "minHeight": "100vh", "overflow": "hidden", "backgroundColor": "#06080c", "backgroundImage": "linear-gradient(rgba(255,255,255,0.025) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,0.025) 1px,transparent 1px)", "backgroundSize": "44px 44px"}}>
@@ -98,9 +99,9 @@ export default function Landing() {
           <a href={"#external"} style={{"padding": "8px 12px", "borderRadius": "9px", "color": "rgba(230,236,244,0.7)"}} className="nx-hover-1">External attack surface red team</a>
           <a href={"#websites"} style={{"padding": "8px 12px", "borderRadius": "9px", "color": "rgba(230,236,244,0.7)"}} className="nx-hover-2">Web apps</a>
           <a href={"#mobile"} style={{"padding": "8px 12px", "borderRadius": "9px", "color": "rgba(230,236,244,0.7)"}} className="nx-hover-3">Mobile apps</a>
-          <a href={"https://docs.naxusai.com/"} style={{"padding": "8px 12px", "borderRadius": "9px", "color": "rgba(230,236,244,0.7)"}} className="nx-hover-4">Docs</a>
+          <a href={`https://docs.${domain}/`} style={{"padding": "8px 12px", "borderRadius": "9px", "color": "rgba(230,236,244,0.7)"}} className="nx-hover-4">Docs</a>
           <a href={"#contact"} style={{"padding": "8px 12px", "borderRadius": "9px", "color": "rgba(230,236,244,0.7)"}} className="nx-hover-5">Contact</a>
-          <a href={"https://dashboard.naxusai.com/auth/login"} style={{"padding": "8px 12px", "borderRadius": "9px", "color": "rgba(230,236,244,0.7)"}} className="nx-hover-6">Log in</a>
+          <a href={`https://dashboard.${domain}/auth/login`} style={{"padding": "8px 12px", "borderRadius": "9px", "color": "rgba(230,236,244,0.7)"}} className="nx-hover-6">Log in</a>
           <a href={"/request-access/"} style={{"marginLeft": "6px", "padding": "8px 16px", "borderRadius": "10px", "fontWeight": "500", "color": "#04070a", "background": "#4BF0C0", "boxShadow": "0 0 24px -4px rgba(75,240,192,0.6)"}} className="nx-hover-7">Request access</a>
         </nav>
       </div>
@@ -115,7 +116,7 @@ export default function Landing() {
         <p style={{"margin": "0", "maxWidth": "660px", "fontSize": "18px", "lineHeight": "1.55", "color": "rgba(230,236,244,0.62)", "textWrap": "pretty"}}>Mythos-style autonomous pentesting at a better cost. Naxus finds zero-days, exploits them and proves every finding with a PoC and a fix.</p>
         <div style={{"display": "flex", "gap": "12px", "flexWrap": "wrap", "justifyContent": "center"}}>
           <a href={"/request-access/"} style={{"padding": "14px 24px", "borderRadius": "12px", "fontWeight": "500", "fontSize": "15px", "color": "#04070a", "background": "#4BF0C0", "boxShadow": "0 0 34px -6px rgba(75,240,192,0.7)"}} className="nx-hover-8">Request access</a>
-          <a href={"https://dashboard.naxusai.com/auth/login"} style={{"padding": "14px 24px", "borderRadius": "12px", "fontWeight": "500", "fontSize": "15px", "color": "#E6ECF4", "background": "rgba(255,255,255,0.05)", "border": "1px solid rgba(255,255,255,0.12)", "backdropFilter": "blur(12px)"}} className="nx-hover-9">Log in</a>
+          <a href={`https://dashboard.${domain}/auth/login`} style={{"padding": "14px 24px", "borderRadius": "12px", "fontWeight": "500", "fontSize": "15px", "color": "#E6ECF4", "background": "rgba(255,255,255,0.05)", "border": "1px solid rgba(255,255,255,0.12)", "backdropFilter": "blur(12px)"}} className="nx-hover-9">Log in</a>
         </div>
         <span style={{"marginTop": "-12px", "fontSize": "13px", "color": "rgba(230,236,244,0.5)"}}>Naxus is available to approved teams only. Tell us what you want tested and we&apos;ll review your request.</span>
         <div style={{"display": "flex", "gap": "8px", "flexWrap": "wrap", "justifyContent": "center", "fontFamily": "'Geist Mono',monospace", "fontSize": "12px"}}>
@@ -453,7 +454,7 @@ export default function Landing() {
           <p style={{"margin": "0", "maxWidth": "560px", "fontSize": "16px", "lineHeight": "1.6", "color": "rgba(230,236,244,0.62)", "textWrap": "pretty"}}>Naxus is invite-only. Request access and tell us what you want tested: a repository, your company, a web app or a mobile app. Once approved, you can launch scans yourself.</p>
           <div style={{"display": "flex", "gap": "12px", "flexWrap": "wrap", "justifyContent": "center"}}>
             <a href={"/request-access/"} style={{"padding": "14px 24px", "borderRadius": "12px", "fontWeight": "500", "fontSize": "15px", "color": "#04070a", "background": "#4BF0C0", "boxShadow": "0 0 34px -6px rgba(75,240,192,0.7)"}} className="nx-hover-16">Request access</a>
-            <a href={"https://dashboard.naxusai.com/auth/login"} style={{"padding": "14px 24px", "borderRadius": "12px", "fontWeight": "500", "fontSize": "15px", "color": "#E6ECF4", "background": "rgba(255,255,255,0.05)", "border": "1px solid rgba(255,255,255,0.12)"}} className="nx-hover-17">Log in</a>
+            <a href={`https://dashboard.${domain}/auth/login`} style={{"padding": "14px 24px", "borderRadius": "12px", "fontWeight": "500", "fontSize": "15px", "color": "#E6ECF4", "background": "rgba(255,255,255,0.05)", "border": "1px solid rgba(255,255,255,0.12)"}} className="nx-hover-17">Log in</a>
           </div>
         </div>
       </section>
@@ -467,11 +468,11 @@ export default function Landing() {
           <span style={{"fontFamily": "'Geist Mono',monospace", "fontSize": "11.5px", "color": "rgba(230,236,244,0.4)"}}>© 2026 · All rights reserved</span>
         </div>
         <nav style={{"display": "flex", "gap": "20px", "flexWrap": "wrap", "fontSize": "13px"}}>
-          <a href={"mailto:info@naxusai.com"} style={{"color": "rgba(230,236,244,0.6)"}}>Contact</a>
+          <a href={`mailto:info@${domain}`} style={{"color": "rgba(230,236,244,0.6)"}}>Contact</a>
           <a href={"https://discord.com/invite/NC9XxWvcjX"} style={{"color": "rgba(230,236,244,0.6)"}}>Discord</a>
-          <a href={"https://docs.naxusai.com/"} style={{"color": "rgba(230,236,244,0.6)"}}>Docs</a>
-          <a href={"https://docs.naxusai.com/privacy-policy"} style={{"color": "rgba(230,236,244,0.6)"}}>Privacy</a>
-          <a href={"https://dashboard.naxusai.com/auth/login"} style={{"color": "rgba(230,236,244,0.6)"}}>Log in</a>
+          <a href={`https://docs.${domain}/`} style={{"color": "rgba(230,236,244,0.6)"}}>Docs</a>
+          <a href={`https://docs.${domain}/privacy-policy`} style={{"color": "rgba(230,236,244,0.6)"}}>Privacy</a>
+          <a href={`https://dashboard.${domain}/auth/login`} style={{"color": "rgba(230,236,244,0.6)"}}>Log in</a>
         </nav>
       </div>
     </footer>
