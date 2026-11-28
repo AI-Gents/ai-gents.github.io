@@ -9,7 +9,7 @@ const siteConfig = {
     description: "Offensive AI for finding zero-days in code and infrastructure",
   } as NextSeoProps,
   termsUrl: "#",
-  privacyUrl: "https://docs.naxusai.com/privacy-policy",
+  privacyUrl: "https://docs.axcalon.com/privacy-policy",
   header: {
     links: [
       {
@@ -22,7 +22,7 @@ const siteConfig = {
       // },
       {
         label: "Docs",
-        href: "https://docs.naxusai.com/",
+        href: "https://docs.axcalon.com/",
       },
       {
         id: "contact",
@@ -30,7 +30,7 @@ const siteConfig = {
       },
       {
         label: "Login",
-        href: "https://dashboard.naxusai.com/auth/login",
+        href: "https://dashboard.axcalon.com/auth/login",
         variant: "primary",
       },
     ],
@@ -39,7 +39,7 @@ const siteConfig = {
     copyright: <>AXCALON © {new Date().getFullYear()} - All rights reserved</>,
     links: [
       {
-        href: "mailto:info@naxusai.com",
+        href: "mailto:info@axcalon.com",
         label: "Contact",
       },
       {
@@ -47,7 +47,7 @@ const siteConfig = {
         label: "Discord",
       },
       {
-        href: "https://docs.naxusai.com/privacy-policy",
+        href: "https://docs.axcalon.com/privacy-policy",
         label: "Privacy",
       },
     ],
