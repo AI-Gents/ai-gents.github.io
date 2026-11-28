@@ -4,7 +4,9 @@ import Head from 'next/head';
 import Script from 'next/script';
 import { useEffect, useRef, useState } from 'react';
 
-const API = 'https://contact.naxusai.com/access-requests';
+import { domain } from '../data/landing-domains';
+
+const API = `https://contact.${domain}/access-requests`;
 const SITEKEY = '0x4AAAAAAF03PSpnBuhgq60_';
 const services = [
  ['code', 'Code scanning', '0-day hunting plus commit and PR monitoring'],
@@ -50,7 +52,7 @@ export default function RequestAccess() {
   finally { setBusy(false); setToken(''); setVerifying(false); if (widget.current !== null) window.turnstile?.reset(widget.current); }
  }
  return <><Head><title>Request access to Naxus</title><meta name="description" content="Request invite-only access to Naxus autonomous AI pentesting."/></Head><Script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" onReady={() => setReady(true)} onError={() => setError('Security verification could not load. Please reload or email info@naxusai.com.')} strategy="afterInteractive"/>
- <div className="nx-request"><header><Logo/><div><Link href="/">← Back to site</Link><a className="nx-ghost" href="https://dashboard.naxusai.com/auth/login">Log in</a></div></header>
+ <div className="nx-request"><header><Logo/><div><Link href="/">← Back to site</Link><a className="nx-ghost" href={`https://dashboard.${domain}/auth/login`}>Log in</a></div></header>
  <main><aside><span className="nx-invite">● INVITE ONLY</span><h1>Request access to Naxus</h1><p>Naxus runs real attacks, so access is granted to approved teams only. Tell us who you are and what you want tested, and we&apos;ll get back to you.</p><small>Questions first? Write to <a href="mailto:info@naxusai.com">info@naxusai.com</a> or join our <a href="https://discord.com/invite/NC9XxWvcjX">Discord</a>.</small></aside>
  <section className="nx-form-card">{sent ? <div className="nx-success" role="status"><Image unoptimized src="/naxus-mark.svg" width="64" height="64" alt="Naxus"/><h2>Request received</h2><p>Thanks. Our team will review it and reply by email. If it&apos;s a fit, we&apos;ll set up a short scoping call before enabling your workspace.</p><div><Link className="nx-primary" href="/">Back to site</Link><button className="nx-ghost" onClick={() => { setSent(false); setError(''); }}>Send another request</button></div></div> : <form onSubmit={submit}>
  <fieldset><legend>01 · ABOUT YOU</legend><div className="nx-fields"><Field name="full_name" label="Full name" placeholder="Jane Doe"/><Field name="email" label="Work email" type="email" placeholder="jane@company.com"/><Field name="role" label="Role" options={roles}/><Field name="linkedin_url" label="LinkedIn" placeholder="linkedin.com/in/…" optional/></div></fieldset>

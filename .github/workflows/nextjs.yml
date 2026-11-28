@@ -33,6 +33,11 @@ jobs:
   # Build job
   build:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [legacy, axcalon]
+    env:
+      NEXT_PUBLIC_AXCALON_LANDING: ${{ matrix.target == 'axcalon' && 'true' || 'false' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -40,14 +45,10 @@ jobs:
         id: detect-package-manager
         run: |
           if [ -f "${{ github.workspace }}/yarn.lock" ]; then
-            echo "manager=yarn" >> $GITHUB_OUTPUT
-            echo "command=install" >> $GITHUB_OUTPUT
-            echo "runner=yarn" >> $GITHUB_OUTPUT
+            printf '%s\n' manager=yarn command=install runner=yarn >> "$GITHUB_OUTPUT"
             exit 0
           elif [ -f "${{ github.workspace }}/package.json" ]; then
-            echo "manager=npm" >> $GITHUB_OUTPUT
-            echo "command=ci" >> $GITHUB_OUTPUT
-            echo "runner=npx --no-install" >> $GITHUB_OUTPUT
+            printf '%s\n' manager=npm command=ci 'runner=npx --no-install' >> "$GITHUB_OUTPUT"
             exit 0
           else
             echo "Unable to determine package manager"
@@ -60,6 +61,7 @@ jobs:
           node-version: "18"
           cache: ${{ steps.detect-package-manager.outputs.manager }}
       - name: Setup Pages
+        if: matrix.target == 'legacy'
         uses: actions/configure-pages@v4
         # next.config.mjs already configures static images and directory routes.
         # Auto-injection creates next.config.js and shadows that configuration.
@@ -69,10 +71,10 @@ jobs:
           path: |
             .next/cache
           # Generate a new cache whenever packages or source files change.
-          key: ${{ runner.os }}-nextjs-${{ hashFiles('**/package-lock.json', '**/yarn.lock') }}-${{ hashFiles('**.[jt]s', '**.[jt]sx') }}
+          key: ${{ runner.os }}-nextjs-${{ matrix.target }}-${{ hashFiles('**/package-lock.json', '**/yarn.lock') }}-${{ hashFiles('**.[jt]s', '**.[jt]sx') }}
           # If source files changed but packages didn't, rebuild from a prior cache.
           restore-keys: |
-            ${{ runner.os }}-nextjs-${{ hashFiles('**/package-lock.json', '**/yarn.lock') }}-
+            ${{ runner.os }}-nextjs-${{ matrix.target }}-${{ hashFiles('**/package-lock.json', '**/yarn.lock') }}-
       - name: Restore installed dependencies
         id: dependencies
         uses: actions/cache@v5
@@ -88,10 +90,20 @@ jobs:
         run: ${{ steps.detect-package-manager.outputs.runner }} next build
       - name: Static HTML export with Next.js
         run: ${{ steps.detect-package-manager.outputs.runner }} next export
-      - name: Upload artifact
+      - name: Upload Pages artifact
+        if: matrix.target == 'legacy'
         uses: actions/upload-pages-artifact@v3
         with:
           path: ./out
+
+      - name: Upload Axcalon artifact
+        if: matrix.target == 'axcalon'
+        uses: actions/upload-artifact@v4
+        with:
+          name: axcalon-landing
+          path: ./out
+          include-hidden-files: true
+          if-no-files-found: error
 
   # Deployment job
   deploy:
@@ -104,3 +116,31 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  deploy-axcalon:
+    runs-on: ubuntu-latest
+    needs: build
+    if: vars.AXCALON_LANDING_DISTRIBUTION_ID != ''
+    env:
+      LANDING_DISTRIBUTION_ID: ${{ vars.AXCALON_LANDING_DISTRIBUTION_ID }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: axcalon-landing
+          path: out
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-region: eu-west-1
+          role-to-assume: arn:aws:iam::947247140022:role/axcalon-landing-github-deploy
+      - name: Publish landing page
+        shell: bash
+        run: |
+          set -euo pipefail
+          bucket=s3://axcalon-landing-947247140022/
+          test -s out/index.html
+          test -s out/request-access/index.html
+          aws s3 sync out/ "$bucket" --exclude '*.html' --only-show-errors
+          aws s3 cp out/ "$bucket" --recursive --exclude '*' --include '*.html' --cache-control no-cache --only-show-errors
+          invalidation=$(aws cloudfront create-invalidation --distribution-id "$LANDING_DISTRIBUTION_ID" \
+            --paths '/*' --query Invalidation.Id --output text)
+          aws cloudfront wait invalidation-completed --distribution-id "$LANDING_DISTRIBUTION_ID" --id "$invalidation"
