@@ -97,7 +97,7 @@ const HeroSection: React.FC = () => {
                 <ButtonGroup spacing={4} display={"flex"} alignItems="center">
                   <ButtonLink
                     size="lg"
-                    href="https://dashboard.naxusai.com/auth/login"
+                    href="https://dashboard.axcalon.com/auth/login"
                     variant="outline"
                     colorScheme="primary"
                     rightIcon={
@@ -344,7 +344,7 @@ const ContactSection = () => {
       ].join("\n")
     );
 
-    window.location.href = `mailto:info@naxusai.com?subject=${subject}&body=${body}`;
+    window.location.href = `mailto:info@axcalon.com?subject=${subject}&body=${body}`;
   };
 
   return (
@@ -366,8 +366,8 @@ const ContactSection = () => {
             </Text>
             <Text color="gray.400" fontSize="lg">
               Prefer direct email?{" "}
-              <Link href="mailto:info@naxusai.com" color="primary.300">
-                info@naxusai.com
+              <Link href="mailto:info@axcalon.com" color="primary.300">
+                info@axcalon.com
               </Link>
             </Text>
           </Stack>
@@ -447,7 +447,7 @@ export async function getStaticProps() {
     props: {
       announcement: {
         title: "Autonomous offensive AI for finding zero-days in code and infrastructure.",
-        href: "https://dashboard.naxusai.com/auth/login",
+        href: "https://dashboard.axcalon.com/auth/login",
         action: false,
       },
     },

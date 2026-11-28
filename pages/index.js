@@ -2,7 +2,7 @@ import Head from 'next/head';
 import Image from 'next/image';
 import { Fragment, useState } from 'react';
 import { useTypewriter } from '../hooks/use-typewriter';
-import { domain, landingHost } from '../data/landing-domains';
+import { domain } from '../data/landing-domains';
 
 export default function Landing() {
  const typed = useTypewriter(['are exploited.', 'become incidents.', 'reach production.', 'escape your perimeter.', 'find you.', "become someone else's 0-day."]);
@@ -73,7 +73,7 @@ export default function Landing() {
         { t: 'Mythos style… but better', d: 'Comparable autonomous zero-day hunting with faster runs, sharper code-graph reasoning and pricing built for real teams.', c: cy },
       ],
     };})();
- return <><Head><title>Axcalon · Autonomous AI pentesting for code, perimeter, web and mobile apps</title><meta name="description" content="Invite-only AI agents that find zero-days in your code, red-team your external attack surface, and pentest your web and mobile apps, with a PoC and fix for every finding."/><link rel="canonical" href={`https://${landingHost}/`}/></Head>
+ return <><Head><title>Axcalon · Autonomous AI pentesting for code, perimeter, web and mobile apps</title><meta name="description" content="Invite-only AI agents that find zero-days in your code, red-team your external attack surface, and pentest your web and mobile apps, with a PoC and fix for every finding."/><link rel="canonical" href={`https://${domain}/`}/></Head>
 
 
 <div style={{"position": "relative", "minHeight": "100vh", "overflow": "hidden", "backgroundColor": "#06080c", "backgroundImage": "linear-gradient(rgba(255,255,255,0.025) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,0.025) 1px,transparent 1px)", "backgroundSize": "44px 44px"}}>
