@@ -14,3 +14,16 @@ Treat merge-policy changes, drafts and non-default targets as maintainer decisio
 Repairable or uncertain changes receive a hold explaining the missing evidence or proposed fix.
 Manual runs default to summary-only.
 The public caller resolves a completed validation run to its exact open PR head using GitHub metadata without reading any workflow artifact.
+
+## GitHub App credential
+
+Register a private GitHub App with Contents and Pull requests write access, default Metadata read access, and webhooks disabled.
+Install it on the selected repositories.
+Keep the private key on the trusted rotation host.
+Use [the rotator](rotate-token.py) with an owner-only JSON file containing `owner`, `client_id`, `installation_id`, `key` (PEM path relative to the configuration file), and `repositories` (repository names).
+Run it every ten minutes to publish short-lived per-repository `PR_REVIEW_GITHUB_TOKEN` values.
+Its check mode verifies the installation and mints a scoped token without writing secrets.
+
+A repair may update regular text files already in a PR's diff and add regression tests under `tests/`.
+The publisher commits against the expected head in one atomic GitHub mutation.
+Validation and review run again on the repaired head.

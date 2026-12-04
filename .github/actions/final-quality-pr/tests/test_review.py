@@ -1,4 +1,5 @@
 import importlib.util
+import sys
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -9,7 +10,11 @@ spec = importlib.util.spec_from_file_location(
     "pr_quality_review", Path(__file__).resolve().parents[1] / "review.py"
 )
 review = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(review)
+sys.path.insert(0, str(Path(spec.origin).parent))
+try:
+    spec.loader.exec_module(review)
+finally:
+    sys.path.pop(0)
 
 
 @pytest.fixture
@@ -66,6 +71,7 @@ def test_merge_pins_reviewed_head_and_checks_final_state(monkeypatch, pull_reque
 
 
 def test_new_head_after_comment_prevents_close(monkeypatch, pull_request, status):
+    monkeypatch.setenv("PR_REVIEW_GITHUB_TOKEN", "test-token")
     changed = pull_request | {"head": {"sha": "new"}}
     monkeypatch.setattr(review, "pr_state", Mock(side_effect=[(pull_request, status), (changed, status)]))
     monkeypatch.setattr(review, "summary", Mock())
@@ -163,7 +169,7 @@ def test_snapshot_keeps_pr_delimiters_as_data(pull_request, status, monkeypatch)
     monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
     patch = f"@@ -0,0 +1 @@\n+{marker}"
     files = [{"filename": "README.md", "patch": patch, "additions": 1, "deletions": 0, "status": "modified"}]
-    monkeypatch.setattr(review, "gh", Mock(side_effect=[files, [], [], [], []]))
+    monkeypatch.setattr(review, "gh", Mock(side_effect=[files, [], [], [], [], {"message": "Original change"}]))
 
     saved = review.snapshot("org/repo", "1")
     prompt = review.review_prompt(saved["evidence"])
@@ -227,3 +233,81 @@ def test_reviewer_does_not_wait_on_its_own_publish_job(pull_request, monkeypatch
                    "detailsUrl": "https://github.com/org/repo/actions/runs/1070/job/23"})
     _, status = review.pr_state("org/repo", "1")
     assert review.check_gate(status)
+
+
+def test_close_uses_the_app_identity_and_verifies_state(monkeypatch, pull_request, status):
+    status["reviewDecision"] = "REVIEW_REQUIRED"
+    monkeypatch.setenv("PR_REVIEW_GITHUB_TOKEN", "test-token")
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    summary = Mock()
+    monkeypatch.setattr(review, "summary", summary)
+    calls = Mock(side_effect=[{}, {}, {"state": "closed", "merged": False}])
+    monkeypatch.setattr(review, "gh", calls)
+
+    review.publish("org/repo", "1", decision(pull_request, status, "close"), True)
+
+    assert calls.call_args_list[1].args == ("api", "--method", "PATCH", "repos/org/repo/pulls/1", "-f", "state=closed")
+    assert calls.call_args_list[1].kwargs == {"token": "test-token"}
+    assert summary.call_args.args == ("GitHub confirmed close.",)
+
+
+def test_publisher_commits_a_repair_at_the_reviewed_head(monkeypatch, pull_request, status):
+    import base64
+
+    monkeypatch.setenv("PR_REVIEW_GITHUB_TOKEN", "test-token")
+    pull_request["head"]["ref"] = "proposal"
+    pull_request["changed_files"] = 1
+    entry = decision(pull_request, status, "repair")
+    entry["decision"]["edits"] = [{"path": "example.py", "before": "old", "after": "new"}]
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    monkeypatch.setattr(review, "summary", Mock())
+    calls = Mock(side_effect=[
+        {"message": "Original", "tree": {"sha": "tree"}},
+        [{"filename": "example.py", "status": "modified"}],
+        {"truncated": False, "tree": [{"path": "example.py", "mode": "100644", "sha": "blob"}]},
+        {"size": 6, "encoding": "base64", "content": base64.b64encode(b"old\nok").decode()},
+        {"data": {"createCommitOnBranch": {"commit": {"oid": "repair"}}}},
+        {"head": {"sha": "repair"}},
+        {},
+    ])
+    monkeypatch.setattr(review, "gh", calls)
+
+    review.publish("org/repo", "1", entry, True)
+
+    mutation = calls.call_args_list[4]
+    assert mutation.args == ("api", "graphql")
+    assert mutation.kwargs["token"] == "test-token"
+    value = mutation.kwargs["payload"]["variables"]["input"]
+    assert value["expectedHeadOid"] == "original"
+    assert value["branch"] == {"repositoryNameWithOwner": "org/repo", "branchName": "proposal"}
+    assert base64.b64decode(value["fileChanges"]["additions"][0]["contents"]) == b"new\nok"
+    assert calls.call_args_list[-1].args[1] == "repos/org/repo/issues/1/comments"
+
+
+def test_repair_rejects_an_ambiguous_match(monkeypatch, pull_request):
+    import base64
+
+    pull_request["head"]["ref"] = "proposal"
+    pull_request["changed_files"] = 1
+    calls = Mock(side_effect=[
+        {"message": "Original", "tree": {"sha": "tree"}},
+        [{"filename": "example.py", "status": "modified"}],
+        {"truncated": False, "tree": [{"path": "example.py", "mode": "100644", "sha": "blob"}]},
+        {"size": 7, "encoding": "base64", "content": base64.b64encode(b"old\nold").decode()},
+    ])
+
+    with pytest.raises(ValueError, match="exactly once"):
+        review.commit_repair(calls, "org/repo", "1", pull_request,
+                             [{"path": "example.py", "before": "old", "after": "new"}], "test-token")
+
+    assert all(call.args[1] != "graphql" for call in calls.call_args_list)
+
+
+def test_repair_rejects_a_second_bot_commit(pull_request):
+    pull_request["head"]["ref"] = "proposal"
+    calls = Mock(return_value={"message": review.repair_marker("1")})
+
+    with pytest.raises(ValueError, match="one repair"):
+        review.commit_repair(calls, "org/repo", "1", pull_request, [], "test-token")
+
+    assert calls.call_count == 1
