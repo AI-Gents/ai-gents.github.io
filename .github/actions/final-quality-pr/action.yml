@@ -1,0 +1,79 @@
+name: Final quality PR
+description: Review one pull request and publish a verified decision
+inputs:
+  phase:
+    description: review or publish
+    required: true
+  pr:
+    description: PR number, or empty to resolve a public validation run
+    default: ''
+  github-token:
+    description: Repository token with permissions for the selected phase
+    required: true
+  codex-token:
+    description: Rotating model credential for the review phase
+    default: ''
+  merge-token:
+    description: Repository-scoped Contents write credential for merges
+    default: ''
+  validation-check:
+    description: Name of the repository check required before merge
+    default: PR validation
+  decision:
+    description: Decision JSON from the review phase
+    default: ''
+  apply:
+    description: Whether to publish a decision
+    default: 'false'
+outputs:
+  pr:
+    description: PR number reviewed
+    value: ${{ steps.snapshot.outputs.pr }}
+  decision:
+    description: Review decision for the publication phase
+    value: ${{ steps.review.outputs.decision }}
+runs:
+  using: composite
+  steps:
+    - name: Gather live evidence
+      if: inputs.phase == 'review'
+      id: snapshot
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REVIEW_PR: ${{ inputs.pr }}
+        REVIEW_VALIDATION_CHECK: ${{ inputs.validation-check }}
+      run: python3 "$GITHUB_ACTION_PATH/review.py" snapshot
+    - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+      if: steps.snapshot.outputs.pr != ''
+      with:
+        node-version: '22'
+        package-manager-cache: false
+    - name: Install current reviewer runtime
+      if: steps.snapshot.outputs.pr != ''
+      shell: bash
+      run: |
+        python3 -m venv "$RUNNER_TEMP/pr-review-venv"
+        "$RUNNER_TEMP/pr-review-venv/bin/python" -m pip install 'chack-agent @ git+https://github.com/carlospolop/chack-agent.git@master'
+        npm install --global @openai/codex@latest
+    - name: Decide how to disposition the PR
+      if: steps.snapshot.outputs.pr != ''
+      id: review
+      shell: bash
+      env:
+        CODEX_ACCESS_TOKEN: ${{ inputs.codex-token }}
+        CHACK_DISABLE_CODEX_NATIVE_WEB: '1'
+        CHACK_CODEX_EXEC_TIMEOUT_SECONDS: '1200'
+      run: |
+        "$RUNNER_TEMP/pr-review-venv/bin/python" "$GITHUB_ACTION_PATH/review.py" review
+    - name: Verify the reviewed revision and apply the decision
+      if: inputs.phase == 'publish'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR_REVIEW_GITHUB_TOKEN: ${{ inputs.merge-token }}
+        REVIEW_PR: ${{ inputs.pr }}
+        REVIEW_VALIDATION_CHECK: ${{ inputs.validation-check }}
+        REVIEW_DECISION: ${{ inputs.decision }}
+        REVIEW_APPLY: ${{ inputs.apply }}
+      run: python3 "$GITHUB_ACTION_PATH/review.py" publish
