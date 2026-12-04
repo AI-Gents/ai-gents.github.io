@@ -398,9 +398,17 @@ def publish(repo, number, entry, apply):
             comment(repo, number, "hold", str(exc), token=token)
             summary(f"Repair held: {exc}")
             return
-        confirmed = gh("api", api)
-        if confirmed["head"]["sha"] != commit["oid"]:
-            raise RuntimeError("GitHub did not confirm the repair as the current PR head.")
+        # Updating the branch is atomic, but the pull request view can lag it.
+        deadline = time.monotonic() + 40
+        while True:
+            confirmed = gh("api", api)
+            head = confirmed["head"]["sha"]
+            if head == commit["oid"]:
+                break
+            if (confirmed["state"] != "open" or head != latest["head"]["sha"]
+                    or time.monotonic() >= deadline):
+                raise RuntimeError("GitHub did not confirm the repair as the current PR head.")
+            time.sleep(2)
         comment(repo, number, "repair", reason, token=token)
         summary(f"GitHub confirmed repair {commit['oid']}. The new head needs its own review and checks.")
         return

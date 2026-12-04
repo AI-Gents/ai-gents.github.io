@@ -267,13 +267,17 @@ def test_publisher_commits_a_repair_at_the_reviewed_head(monkeypatch, pull_reque
         {"truncated": False, "tree": [{"path": "example.py", "mode": "100644", "sha": "blob"}]},
         {"size": 6, "encoding": "base64", "content": base64.b64encode(b"old\nok").decode()},
         {"data": {"createCommitOnBranch": {"commit": {"oid": "repair"}}}},
+        {"state": "open", "head": {"sha": "original"}},
         {"head": {"sha": "repair"}},
         {},
     ])
     monkeypatch.setattr(review, "gh", calls)
+    delay = Mock()
+    monkeypatch.setattr(review.time, "sleep", delay)
 
     review.publish("org/repo", "1", entry, True)
 
+    delay.assert_called_once_with(2)
     mutation = calls.call_args_list[4]
     assert mutation.args == ("api", "graphql")
     assert mutation.kwargs["token"] == "test-token"
