@@ -40,17 +40,36 @@ def decision(pr, status, action):
     }
 
 
-def test_incomplete_diff_is_not_sent_for_decision(monkeypatch, pull_request, status):
+def test_incomplete_diff_is_not_sent_for_decision(monkeypatch, pull_request, status, tmp_path):
     pull_request["changed_files"] = 1
     monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
     monkeypatch.setattr(review, "validation_pending", lambda *_: False)
     monkeypatch.setattr(review, "gh", lambda *_: [{"patch": "@@ -1 +1 @@\n-old\n+new",
                                                  "additions": 2, "deletions": 1}])
 
-    snapshot = review.snapshot("org/repo", "1")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "org/repo")
+    monkeypatch.setenv("REVIEW_PR", "1")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["review.py", "snapshot"])
+    summary = Mock()
+    outputs = Mock()
+    monkeypatch.setattr(review, "summary", summary)
+    monkeypatch.setattr(review, "action_output", outputs)
 
-    assert "evidence" not in snapshot
-    assert review.decide(snapshot)["action"] == "hold"
+    review.main()
+
+    summary.assert_called_once_with("Review could not run: GitHub did not supply a complete text patch for every changed file.")
+    outputs.assert_not_called()
+
+
+def test_publisher_rejects_hold_before_contacting_github(monkeypatch, pull_request, status):
+    calls = Mock()
+    monkeypatch.setattr(review, "gh", calls)
+
+    with pytest.raises(ValueError, match="Invalid review decision"):
+        review.publish("org/repo", "1", decision(pull_request, status, "hold"), True)
+
+    calls.assert_not_called()
 
 
 def test_merge_pins_reviewed_head_and_checks_final_state(monkeypatch, pull_request, status):

@@ -16,7 +16,7 @@ MAX_REASON = 1_000
 MAX_SOURCE_BYTES = 16_000
 CACHE_BREAKPOINT = "<!-- CHACK_PROMPT_CACHE_BREAKPOINT -->"
 WAIT_FOR_CHECKS = 480
-ACTIONS = ("merge", "repair", "close", "hold")
+ACTIONS = ("merge", "repair", "close")
 SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -268,8 +268,6 @@ def review_prompt(evidence):
 
 
 def decide(saved):
-    if "reason" in saved:
-        return {"action": "hold", "reason": saved["reason"]}
     from chack_agent import AgentConfig, Chack, ChackConfig, CredentialsConfig, LoggingConfig
     from chack_agent import ModelConfig, SessionConfig, ToolsConfig
 
@@ -357,9 +355,6 @@ def publish(repo, number, entry, apply):
                 or stamp(pr, status) != entry["stamp"]):
             summary("No action applied: PR state, commits, or reviews changed after the review.")
             return
-        if action == "hold":
-            comment(repo, number, action, reason)
-            return
         if entry["protected"] or pr["draft"] or pr["base"]["ref"] != pr["base"]["repo"]["default_branch"]:
             summary("No action applied: workflow or policy change, draft, or non-default target requires review.")
             return
@@ -395,9 +390,7 @@ def publish(repo, number, entry, apply):
         try:
             commit = commit_repair(gh, repo, number, latest, decision["edits"], token)
         except ValueError as exc:
-            comment(repo, number, "hold", str(exc), token=token)
-            summary(f"Repair held: {exc}")
-            return
+            raise RuntimeError(f"GitHub could not apply the proposed repair: {exc}") from exc
         # Updating the branch is atomic, but the pull request view can lag it.
         deadline = time.monotonic() + 40
         while True:
@@ -474,7 +467,11 @@ def main():
     if not re.fullmatch(r"[1-9][0-9]*", number):
         raise ValueError("Invalid PR number")
     if mode == "snapshot":
-        state_file.write_text(compact(snapshot(repo, number)))
+        saved = snapshot(repo, number)
+        if "reason" in saved:
+            summary(f"Review could not run: {saved['reason']}")
+            return
+        state_file.write_text(compact(saved))
         action_output("pr", number)
     elif mode == "publish":
         publish(repo, number, json.loads(os.environ["REVIEW_DECISION"]), os.environ["REVIEW_APPLY"] == "true")

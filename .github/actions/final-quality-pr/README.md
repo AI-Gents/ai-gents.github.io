@@ -7,11 +7,11 @@ The publish phase applies a decision after re-reading the PR and checking the re
 Call the action from separate review and publication jobs on a trusted checkout.
 Pass `CODEX_ACCESS_TOKEN` to review.
 Pass a repository-scoped `PR_REVIEW_GITHUB_TOKEN` with Contents and Pull requests write to repair, merge or close PRs.
-The workflow token publishes holds. App-authored commits and merges trigger the configured GitHub workflows.
+App-authored commits and merges trigger the configured GitHub workflows.
 Specify the repository validation check by setting `validation-check`.
 
 Treat merge-policy changes, drafts and non-default targets as maintainer decisions.
-The reviewer may propose one bounded repair for a same-repository PR. Uncertain changes receive a hold explaining the missing evidence.
+The reviewer chooses merge, repair and merge, or close. It can propose one bounded repair for a same-repository PR. If evidence collection cannot review the current revision, the run reports the reason in its summary without publishing a decision.
 Manual runs default to summary-only.
 The public caller resolves a completed validation run to its exact open PR head using GitHub metadata without reading any workflow artifact.
 
