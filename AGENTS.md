@@ -10,3 +10,9 @@
 ## Agent prompts
 
 - **Keep agent identities platform-neutral.** Model-facing instructions must describe only the agent's task, scope, tools and output; never tell an agent that it belongs to, works for, or represents Naxus, AI-Gents or any other company, product or platform. Apply this to system/user prompts, shared fragments, injected guidance and launcher-built text, and review the final rendered prompt. Keep names only when needed to use a tool, locate a resource or describe the target; they must not imply agent affiliation.
+
+## PR and Orca worktree lifecycle
+
+- Every requested repository change must result in a GitHub pull request against the configured default branch (a draft PR is fine while work continues). Do not treat a local commit, pushed task branch, or Orca worktree alone as completion; provide the PR URL. Do not push directly to the default branch unless explicitly authorized.
+- If a task will not produce a PR, safely remove only its own task branch (local and remote) and Orca/git worktree after preserving valuable or uncommitted work. Do not leave abandoned branches or worktrees. If cleanup would risk data loss or affect someone else's work, report the blocker rather than deleting it or claiming completion.
+- Keep the branch and worktree while its PR is open. After verifying the PR is merged, delete its task branch (remote and local) and Orca/git worktree and verify cleanup. Never delete default, protected, shared, unrelated, or dirty branches/worktrees; respect reviews, required checks, and branch protection.
