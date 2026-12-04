@@ -27,3 +27,5 @@ Its check mode verifies the installation and mints a scoped token without writin
 A repair may update regular text files already in a PR's diff and add regression tests under `tests/`.
 The publisher commits against the expected head in one atomic GitHub mutation.
 Validation and review run again on the repaired head.
+
+Temporary draft for the final review workflow smoke test.
