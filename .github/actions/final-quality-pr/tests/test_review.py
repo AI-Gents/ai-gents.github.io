@@ -1,0 +1,145 @@
+import importlib.util
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+
+spec = importlib.util.spec_from_file_location(
+    "pr_quality_review", Path(__file__).resolve().parents[1] / "review.py"
+)
+review = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(review)
+
+
+@pytest.fixture
+def pull_request():
+    return {
+        "state": "open", "updated_at": "2026-01-01", "draft": False, "merged": False,
+        "head": {"sha": "original", "repo": {"full_name": "org/repo"}}, "base": {"sha": "base", "ref": "main", "repo": {"default_branch": "main"}},
+    }
+
+
+@pytest.fixture
+def status():
+    return {
+        "latestReviews": [], "reviewDecision": "", "mergeStateStatus": "CLEAN",
+        "statusCheckRollup": [{"name": "PR validation", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+    }
+
+
+def decision(pr, status, action):
+    return {
+        "stamp": review.stamp(pr, status), "updated": pr["updated_at"], "protected": False,
+        "decision": {"action": action, "reason": "The check verified the change."},
+    }
+
+
+def test_incomplete_diff_is_not_sent_for_decision(monkeypatch, pull_request, status):
+    pull_request["changed_files"] = 1
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    monkeypatch.setattr(review, "validation_pending", lambda *_: False)
+    monkeypatch.setattr(review, "gh", lambda *_: [{"patch": "@@ -1 +1 @@\n-old\n+new",
+                                                 "additions": 2, "deletions": 1}])
+
+    snapshot = review.snapshot("org/repo", "1")
+
+    assert "evidence" not in snapshot
+    assert review.decide(snapshot)["action"] == "hold"
+
+
+def test_merge_pins_reviewed_head_and_checks_final_state(monkeypatch, pull_request, status):
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    monkeypatch.setenv("PR_REVIEW_GITHUB_TOKEN", "test-token")
+    summaries = []
+    calls = Mock(side_effect=[{}, {"merged": True}, {"merged": True, "state": "closed"}])
+    monkeypatch.setattr(review, "gh", calls)
+    monkeypatch.setattr(review, "summary", summaries.append)
+
+    review.publish("org/repo", "1", decision(pull_request, status, "merge"), True)
+
+    request = calls.call_args_list[1]
+    assert request.args == ("api", "--method", "PUT", "repos/org/repo/pulls/1/merge",
+                            "-f", "sha=original", "-f", "merge_method=squash")
+    assert request.kwargs == {"token": "test-token"}
+    assert summaries[-1] == "GitHub confirmed merge."
+
+
+def test_new_head_after_comment_prevents_close(monkeypatch, pull_request, status):
+    changed = pull_request | {"head": {"sha": "new"}}
+    monkeypatch.setattr(review, "pr_state", Mock(side_effect=[(pull_request, status), (changed, status)]))
+    monkeypatch.setattr(review, "summary", Mock())
+    calls = Mock(return_value={})
+    monkeypatch.setattr(review, "gh", calls)
+
+    review.publish("org/repo", "1", decision(pull_request, status, "close"), True)
+
+    assert calls.call_count == 1
+    assert calls.call_args.args[1] == "repos/org/repo/issues/1/comments"
+
+
+def test_unrelated_green_check_does_not_authorize_merge(monkeypatch, pull_request, status):
+    entry = decision(pull_request, status, "merge")
+    status["statusCheckRollup"][0]["name"] = "Unrelated check"
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    monkeypatch.setattr(review, "summary", Mock())
+    calls = Mock()
+    monkeypatch.setattr(review, "gh", calls)
+
+    review.publish("org/repo", "1", entry, True)
+
+    calls.assert_not_called()
+
+
+def test_manual_preview_does_not_write_to_github(monkeypatch, pull_request, status):
+    calls = Mock()
+    monkeypatch.setattr(review, "gh", calls)
+    monkeypatch.setattr(review, "summary", Mock())
+
+    review.publish("org/repo", "1", decision(pull_request, status, "close"), False)
+
+    calls.assert_not_called()
+
+
+def test_base_tool_reads_reviewed_revision_and_ignores_checkout_edits(tmp_path, monkeypatch):
+    import subprocess
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()
+
+    git("init", "--quiet")
+    source = tmp_path / "module.py"
+    source.write_text("answer = 42\n")
+    git("add", "module.py")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base")
+    revision = git("rev-parse", "HEAD")
+    source.write_text("answer = 43\n")
+    monkeypatch.chdir(tmp_path)
+
+    inspect = review.base_inspector(revision)
+
+    assert inspect("module.py").splitlines() == ["1: answer = 42"]
+    assert inspect(".", "answer").splitlines() == ["module.py:1:answer = 42"]
+    assert "relative" in inspect("../outside")
+
+
+def test_public_validation_matches_only_the_exact_open_fork_head(monkeypatch):
+    event = {"workflow_run": {
+        "event": "pull_request",
+        "path": ".github/workflows/pr-validation.yml",
+        "head_sha": "reviewed",
+        "head_repository": {"id": 100, "owner": {"login": "contributor"}},
+        "head_branch": "patch",
+    }}
+    requests = Mock(return_value=[
+        {"number": 7, "head": {"sha": "reviewed", "repo": {"id": 100}}},
+        {"number": 8, "head": {"sha": "updated", "repo": {"id": 100}}},
+        {"number": 9, "head": {"sha": "reviewed", "repo": {"id": 200}}},
+    ])
+    monkeypatch.setattr(review, "gh", requests)
+
+    assert review.validation_pr("org/site", event) == "7"
+    assert "head=contributor:patch" in requests.call_args.args
+
+    event["workflow_run"]["head_sha"] = "stale"
+    assert review.validation_pr("org/site", event) == ""
