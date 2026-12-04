@@ -41,7 +41,7 @@ jobs:
         with:
           fetch-depth: 32
           persist-credentials: false
-      - uses: Axcalon/ai-gents.github.io/.github/actions/final-quality-pr@a298f2fa5bbfe3011bae8a7fe85579df2f9ec4e7
+      - uses: Axcalon/ai-gents.github.io/.github/actions/final-quality-pr@6b614f440a9a2215539c4075456b26a428973367
         id: review
         with:
           phase: review
@@ -61,7 +61,7 @@ jobs:
       checks: read
       statuses: read
     steps:
-      - uses: Axcalon/ai-gents.github.io/.github/actions/final-quality-pr@a298f2fa5bbfe3011bae8a7fe85579df2f9ec4e7
+      - uses: Axcalon/ai-gents.github.io/.github/actions/final-quality-pr@6b614f440a9a2215539c4075456b26a428973367
         with:
           phase: publish
           pr: ${{ needs.review.outputs.pr }}

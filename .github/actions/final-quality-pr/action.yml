@@ -14,7 +14,7 @@ inputs:
     description: Rotating model credential for the review phase
     default: ''
   merge-token:
-    description: Repository-scoped Contents write credential for merges
+    description: Repository-scoped GitHub App credential for edits, merges and closure
     default: ''
   validation-check:
     description: Name of the repository check required before merge

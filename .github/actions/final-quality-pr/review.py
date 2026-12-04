@@ -7,6 +7,8 @@ import subprocess
 import sys
 import time
 
+from repair import collect_edits, commit_repair, repair_marker
+
 REVIEW_MODEL = "gpt-5.6-sol"
 MAX_FILES = 60
 MAX_EVIDENCE = 100_000
@@ -14,21 +16,33 @@ MAX_REASON = 1_000
 MAX_SOURCE_BYTES = 16_000
 CACHE_BREAKPOINT = "<!-- CHACK_PROMPT_CACHE_BREAKPOINT -->"
 WAIT_FOR_CHECKS = 480
-ACTIONS = ("merge", "close", "hold")
+ACTIONS = ("merge", "repair", "close", "hold")
 SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["action", "reason"],
-    "properties": {"action": {"enum": list(ACTIONS), "type": "string"}, "reason": {"type": "string"}},
+    "required": ["action", "reason", "edits"],
+    "properties": {
+        "action": {"enum": list(ACTIONS), "type": "string"},
+        "reason": {"type": "string"},
+        "edits": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["path", "before", "after"],
+            "properties": {key: {"type": "string"} for key in ("path", "before", "after")},
+        }},
+    },
 }
 
 
-def gh(*args, token=None):
+def gh(*args, token=None, payload=None):
     env = dict(os.environ)
     env.pop("PR_REVIEW_GITHUB_TOKEN", None)
     if token:
         env["GH_TOKEN"] = token
-    return json.loads(subprocess.check_output(["gh", *args], env=env, timeout=60))
+    if payload is None:
+        return json.loads(subprocess.check_output(["gh", *args], env=env, timeout=60))
+    result = subprocess.run(["gh", *args, "--input", "-"], input=compact(payload),
+                            text=True, stdout=subprocess.PIPE, env=env, check=True, timeout=60)
+    return json.loads(result.stdout)
 
 
 def endpoint(repo, number):
@@ -160,7 +174,12 @@ def snapshot(repo, number):
     current, current_status = pr_state(repo, number)
     if current["state"] != "open" or current["updated_at"] != pr["updated_at"] or stamp(current, current_status) != result["stamp"]:
         return result | {"reason": "The PR changed while its evidence was being collected."}
+    repair_available = bool(head_repo and head_repo["full_name"] == repo and not pr["draft"] and not result["protected"])
+    if repair_available:
+        head_commit = gh("api", f"repos/{repo}/git/commits/{pr['head']['sha']}")
+        repair_available = head_commit["message"].splitlines()[:1] != [repair_marker(number)]
     evidence = {
+        "repair_available": repair_available,
         "pr": f"https://github.com/{repo}/pull/{number}",
         "proposal": focused_pr(pr),
         "files": [{key: item[key] for key in ("filename", "previous_filename", "status", "patch") if key in item}
@@ -184,11 +203,16 @@ def snapshot(repo, number):
 
 
 def validate_decision(decision):
-    if (not isinstance(decision, dict) or decision.keys() != {"action", "reason"}
+    if (not isinstance(decision, dict) or decision.keys() not in ({"action", "reason"}, {"action", "reason", "edits"})
             or decision["action"] not in ACTIONS or not isinstance(decision["reason"], str)
             or not decision["reason"].strip() or len(decision["reason"]) > MAX_REASON):
         raise ValueError("Invalid review decision")
-    return {"action": decision["action"], "reason": " ".join(decision["reason"].split())}
+    validated = {"action": decision["action"], "reason": " ".join(decision["reason"].split())}
+    if validated["action"] == "repair":
+        validated["edits"] = collect_edits(decision.get("edits"))
+    elif decision.get("edits", []) != []:
+        raise ValueError("Only a repair may contain edits.")
+    return validated
 
 
 def base_inspector(revision):
@@ -314,9 +338,9 @@ def summary(message):
         file.write("\n    " + message.replace("\n", "\n    ") + "\n")
 
 
-def comment(repo, number, action, reason):
+def comment(repo, number, action, reason, token=None):
     explanation = f"Automated PR review ({action}): {reason}".replace("@", "@\u200b")
-    gh("api", f"repos/{repo}/issues/{number}/comments", "-f", f"body={explanation}")
+    gh("api", f"repos/{repo}/issues/{number}/comments", "-f", f"body={explanation}", token=token)
 
 
 def publish(repo, number, entry, apply):
@@ -339,10 +363,10 @@ def publish(repo, number, entry, apply):
         if entry["protected"] or pr["draft"] or pr["base"]["ref"] != pr["base"]["repo"]["default_branch"]:
             summary("No action applied: workflow or policy change, draft, or non-default target requires review.")
             return
-        if status["reviewDecision"] in {"CHANGES_REQUESTED", "REVIEW_REQUIRED"}:
+        if action == "merge" and status["reviewDecision"] in {"CHANGES_REQUESTED", "REVIEW_REQUIRED"}:
             summary("No action applied: GitHub requires review or a reviewer requested changes.")
             return
-        if action == "close":
+        if action in {"close", "repair"}:
             break
         gate = check_gate(status)
         if not gate and merge_ready(status):
@@ -355,16 +379,39 @@ def publish(repo, number, entry, apply):
         time.sleep(20)
 
     token = os.environ.get("PR_REVIEW_GITHUB_TOKEN")
-    if action == "merge" and not token:
-        summary("No merge applied: PR_REVIEW_GITHUB_TOKEN is required to preserve push-triggered CI and deployment.")
-        return
-    comment(repo, number, action, reason)
+    if not token:
+        raise RuntimeError(f"The reviewer needs its repository GitHub App token to {action} this PR.")
+    if action != "repair":
+        comment(repo, number, action, reason, token=token)
     latest, latest_status = pr_state(repo, number)
     if latest["state"] != "open" or stamp(latest, latest_status) != entry["stamp"]:
         summary("PR changed before the final action. The review comment was retained.")
         return
 
     api = endpoint(repo, number)
+    if action == "repair":
+        if latest["changed_files"] > MAX_FILES:
+            raise RuntimeError("The current PR exceeds the repair file budget.")
+        try:
+            commit = commit_repair(gh, repo, number, latest, decision["edits"], token)
+        except ValueError as exc:
+            comment(repo, number, "hold", str(exc), token=token)
+            summary(f"Repair held: {exc}")
+            return
+        # Updating the branch is atomic, but the pull request view can lag it.
+        deadline = time.monotonic() + 40
+        while True:
+            confirmed = gh("api", api)
+            head = confirmed["head"]["sha"]
+            if head == commit["oid"]:
+                break
+            if (confirmed["state"] != "open" or head != latest["head"]["sha"]
+                    or time.monotonic() >= deadline):
+                raise RuntimeError("GitHub did not confirm the repair as the current PR head.")
+            time.sleep(2)
+        comment(repo, number, "repair", reason, token=token)
+        summary(f"GitHub confirmed repair {commit['oid']}. The new head needs its own review and checks.")
+        return
     if action == "merge":
         if check_gate(latest_status) or not merge_ready(latest_status):
             summary("GitHub checks or mergeability changed before merge.")
@@ -374,7 +421,7 @@ def publish(repo, number, entry, apply):
         if not response.get("merged"):
             raise RuntimeError("GitHub did not confirm the requested merge")
     else:
-        gh("api", "--method", "PATCH", api, "-f", "state=closed")
+        gh("api", "--method", "PATCH", api, "-f", "state=closed", token=token)
     confirmed = gh("api", api)
     if confirmed["state"] != "closed" or confirmed["merged"] != (action == "merge"):
         raise RuntimeError(f"GitHub did not confirm the final {action} state")
