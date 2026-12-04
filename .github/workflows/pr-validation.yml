@@ -7,6 +7,9 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
+  checks: read
+  statuses: read
 
 concurrency:
   group: pr-validation-${{ github.event.pull_request.number }}
@@ -60,3 +63,17 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/reviewer-test"
           "$RUNNER_TEMP/reviewer-test/bin/python" -m pip install pytest openai-agents
           "$RUNNER_TEMP/reviewer-test/bin/python" -m pytest -q -p no:cacheprovider .github/actions/final-quality-pr/tests
+      - name: Verify the reviewer token can read live checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_PR: ${{ github.event.pull_request.number }}
+        run: |
+          python3 - <<'PYTHON'
+          import os
+          import sys
+          sys.path.insert(0, ".github/actions/final-quality-pr")
+          from review import pr_state
+
+          _, status = pr_state(os.environ["GITHUB_REPOSITORY"], os.environ["REVIEW_PR"])
+          assert any(row.get("name") == "PR validation" for row in status["statusCheckRollup"])
+          PYTHON
