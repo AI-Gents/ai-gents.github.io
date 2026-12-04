@@ -200,3 +200,30 @@ def test_pr_state_preserves_check_conclusions_and_rejects_incomplete_status(pull
         _, status = review.pr_state("org/repo", "1")
         assert [review.check_state(row) for row in status["statusCheckRollup"]] == ["FAILURE", "PENDING"]
         assert review.check_gate(status)
+
+
+def test_reviewer_does_not_wait_on_its_own_publish_job(pull_request, monkeypatch):
+    workflow = "org/repo/.github/workflows/pr-review.yml@refs/heads/main"
+    monkeypatch.setenv("GITHUB_WORKFLOW_REF", workflow)
+    monkeypatch.setenv("GITHUB_RUN_ID", "107")
+    checks = [
+        {"name": "publish", "status": "IN_PROGRESS",
+         "detailsUrl": "https://github.com/org/repo/actions/runs/107/job/11"},
+        {"name": "PR validation", "status": "COMPLETED", "conclusion": "SUCCESS",
+         "detailsUrl": "https://github.com/org/repo/actions/runs/108/job/22"},
+    ]
+    fields = {
+        "headRefOid": "original", "mergeStateStatus": "UNSTABLE", "reviewDecision": None,
+        "latestReviews": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+        "statusCheckRollup": {"contexts": {"nodes": checks, "pageInfo": {"hasNextPage": False}}},
+    }
+    query = {"data": {"repository": {"pullRequest": fields}}}
+    monkeypatch.setattr(review, "gh", Mock(side_effect=[pull_request, query, pull_request, query]))
+    _, status = review.pr_state("org/repo", "1")
+    assert not review.check_gate(status)
+    assert review.merge_ready(status)
+
+    checks.append({"name": "Other checks", "status": "IN_PROGRESS",
+                   "detailsUrl": "https://github.com/org/repo/actions/runs/1070/job/23"})
+    _, status = review.pr_state("org/repo", "1")
+    assert review.check_gate(status)

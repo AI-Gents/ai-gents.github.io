@@ -49,7 +49,7 @@ query($owner: String!, $repo: String!, $number: Int!) {
       statusCheckRollup {
         contexts(first: 100) {
           nodes {
-            ... on CheckRun { name status conclusion }
+            ... on CheckRun { name status conclusion detailsUrl }
             ... on StatusContext { context state }
           }
           pageInfo { hasNextPage }
@@ -78,8 +78,22 @@ def pr_state(repo, number):
     checks = rollup["contexts"] if rollup else {"nodes": [], "pageInfo": {"hasNextPage": False}}
     if reviews["pageInfo"]["hasNextPage"] or checks["pageInfo"]["hasNextPage"]:
         raise RuntimeError("The reviewer could not read all review and check states")
+    external_checks = [row for row in checks["nodes"] if not own_reviewer_check(repo, row)]
     return pr, {"latestReviews": reviews["nodes"], "reviewDecision": fields["reviewDecision"] or "",
-                "mergeStateStatus": fields["mergeStateStatus"], "statusCheckRollup": checks["nodes"]}
+                "mergeStateStatus": fields["mergeStateStatus"], "statusCheckRollup": external_checks,
+                "reviewerChecks": len(external_checks) != len(checks["nodes"])}
+
+
+def own_reviewer_check(repo, row):
+    if not os.environ.get("GITHUB_WORKFLOW_REF", "").startswith(f"{repo}/.github/workflows/pr-review.yml@"):
+        return False
+    run = os.environ.get("GITHUB_RUN_ID", "")
+    if not run.isdigit():
+        return False
+    base = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+    url = row.get("detailsUrl") or ""
+    prefix = f"{base}/{repo}/actions/runs/{run}"
+    return url == prefix or url.startswith(prefix + "/")
 
 
 def stamp(pr, status):
@@ -287,6 +301,13 @@ def check_gate(status):
     return ""
 
 
+def merge_ready(status):
+    state = status["mergeStateStatus"]
+    # GitHub can mark the PR unstable while this workflow's publish job is
+    # running. Required checks are still enforced by GitHub at merge time.
+    return state == "CLEAN" or (state == "UNSTABLE" and status.get("reviewerChecks", False))
+
+
 def summary(message):
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as file:
         # Keep reviewer output as literal text in the run summary.
@@ -324,7 +345,7 @@ def publish(repo, number, entry, apply):
         if action == "close":
             break
         gate = check_gate(status)
-        if not gate and status["mergeStateStatus"] == "CLEAN":
+        if not gate and merge_ready(status):
             break
         states = {check_state(row) for row in status["statusCheckRollup"]}
         waiting = (not states or bool(states & {"PENDING", "QUEUED", "IN_PROGRESS", "EXPECTED", "REQUESTED"}))
@@ -345,7 +366,7 @@ def publish(repo, number, entry, apply):
 
     api = endpoint(repo, number)
     if action == "merge":
-        if check_gate(latest_status) or latest_status["mergeStateStatus"] != "CLEAN":
+        if check_gate(latest_status) or not merge_ready(latest_status):
             summary("GitHub checks or mergeability changed before merge.")
             return
         response = gh("api", "--method", "PUT", f"{api}/merge", "-f", f"sha={latest['head']['sha']}",
