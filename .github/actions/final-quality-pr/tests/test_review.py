@@ -175,3 +175,28 @@ def test_snapshot_keeps_pr_delimiters_as_data(pull_request, status, monkeypatch)
     assert not before
     assert evidence["proposal"]["description"] == marker
     assert evidence["files"][0]["patch"] == patch
+
+
+@pytest.mark.parametrize("more_checks", [False, True])
+def test_pr_state_preserves_check_conclusions_and_rejects_incomplete_status(pull_request, monkeypatch, more_checks):
+    checks = {
+        "nodes": [{"name": "PR validation", "status": "COMPLETED", "conclusion": "FAILURE"},
+                  {"context": "External validation", "state": "PENDING"}],
+        "pageInfo": {"hasNextPage": more_checks},
+    }
+    fields = {
+        "headRefOid": "original", "mergeStateStatus": "UNSTABLE", "reviewDecision": None,
+        "latestReviews": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+        "statusCheckRollup": {"contexts": checks},
+    }
+    monkeypatch.setattr(review, "gh", Mock(side_effect=[
+        pull_request, {"data": {"repository": {"pullRequest": fields}}},
+    ]))
+
+    if more_checks:
+        with pytest.raises(RuntimeError, match="could not read all"):
+            review.pr_state("org/repo", "1")
+    else:
+        _, status = review.pr_state("org/repo", "1")
+        assert [review.check_state(row) for row in status["statusCheckRollup"]] == ["FAILURE", "PENDING"]
+        assert review.check_gate(status)

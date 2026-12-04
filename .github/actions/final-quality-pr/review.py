@@ -35,11 +35,51 @@ def endpoint(repo, number):
     return f"repos/{repo}/pulls/{number}"
 
 
+PR_STATE_QUERY = """
+query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      headRefOid
+      mergeStateStatus
+      reviewDecision
+      latestReviews(first: 100) {
+        nodes { id state submittedAt body }
+        pageInfo { hasNextPage }
+      }
+      statusCheckRollup {
+        contexts(first: 100) {
+          nodes {
+            ... on CheckRun { name status conclusion }
+            ... on StatusContext { context state }
+          }
+          pageInfo { hasNextPage }
+        }
+      }
+    }
+  }
+}
+"""
+
+
 def pr_state(repo, number):
     pr = gh("api", endpoint(repo, number))
-    status = gh("pr", "view", number, "-R", repo, "--json",
-                "latestReviews,reviewDecision,mergeStateStatus,statusCheckRollup")
-    return pr, status
+    if pr["state"] != "open":
+        return pr, {"latestReviews": [], "reviewDecision": "", "mergeStateStatus": "", "statusCheckRollup": []}
+    owner, name = repo.split("/")
+    # The default gh field selection includes Actions run metadata. Fetch the
+    # check fields directly so the repository token only needs check access.
+    result = gh("api", "graphql", "-f", f"query={PR_STATE_QUERY}", "-f", f"owner={owner}",
+                "-f", f"repo={name}", "-F", f"number={number}")
+    fields = result["data"]["repository"]["pullRequest"]
+    if fields["headRefOid"] != pr["head"]["sha"]:
+        raise RuntimeError("The pull request head changed while reading GitHub status")
+    reviews = fields["latestReviews"]
+    rollup = fields["statusCheckRollup"]
+    checks = rollup["contexts"] if rollup else {"nodes": [], "pageInfo": {"hasNextPage": False}}
+    if reviews["pageInfo"]["hasNextPage"] or checks["pageInfo"]["hasNextPage"]:
+        raise RuntimeError("The reviewer could not read all review and check states")
+    return pr, {"latestReviews": reviews["nodes"], "reviewDecision": fields["reviewDecision"] or "",
+                "mergeStateStatus": fields["mergeStateStatus"], "statusCheckRollup": checks["nodes"]}
 
 
 def stamp(pr, status):
