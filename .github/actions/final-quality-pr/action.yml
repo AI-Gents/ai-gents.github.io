@@ -1,30 +1,33 @@
 name: Final quality PR
-description: Review one pull request and publish a verified decision
+description: Review one pull request and merge it, repair it, or close it
 inputs:
   phase:
-    description: review or publish
+    description: review, publish, or sweep (start reviews for idle PRs across the App installation)
     required: true
   pr:
-    description: PR number, or empty to resolve a public validation run
+    description: PR number; empty resolves it from a workflow_run event
     default: ''
   github-token:
-    description: Repository token with permissions for the selected phase
+    description: Workflow token (review needs actions write to rerun flaky jobs; publish needs it to requeue)
     required: true
   codex-token:
-    description: Rotating model credential for the review phase
+    description: Model credential for the review phase
     default: ''
-  merge-token:
-    description: Repository-scoped GitHub App credential for edits, merges and closure
+  app-client-id:
+    description: Client ID of the GitHub App that publishes decisions
     default: ''
-  validation-check:
-    description: Name of the repository check required before merge
-    default: PR validation
+  app-private-key:
+    description: Private key of that GitHub App
+    default: ''
   decision:
     description: Decision JSON from the review phase
     default: ''
   apply:
-    description: Whether to publish a decision
+    description: Whether to publish the decision
     default: 'false'
+  attempt:
+    description: Requeue counter for refused merges
+    default: '0'
 outputs:
   pr:
     description: PR number reviewed
@@ -42,7 +45,6 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.github-token }}
         REVIEW_PR: ${{ inputs.pr }}
-        REVIEW_VALIDATION_CHECK: ${{ inputs.validation-check }}
       run: python3 "$GITHUB_ACTION_PATH/review.py" snapshot
     - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
       if: steps.snapshot.outputs.pr != ''
@@ -54,26 +56,60 @@ runs:
       shell: bash
       run: |
         python3 -m venv "$RUNNER_TEMP/pr-review-venv"
-        "$RUNNER_TEMP/pr-review-venv/bin/python" -m pip install 'chack-agent @ git+https://github.com/carlospolop/chack-agent.git@master'
-        npm install --global @openai/codex@latest
-    - name: Decide how to disposition the PR
+        "$RUNNER_TEMP/pr-review-venv/bin/python" -m pip install --quiet 'chack-agent @ git+https://github.com/carlospolop/chack-agent.git@master'
+        npm install --global --silent @openai/codex@latest
+    - name: Mint a read-only token for companion repositories
+      if: steps.snapshot.outputs.pr != '' && inputs.app-private-key != ''
+      id: org-read
+      continue-on-error: true
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ inputs.app-client-id }}
+        private-key: ${{ inputs.app-private-key }}
+        owner: ${{ github.repository_owner }}
+        permission-contents: read
+        permission-pull-requests: read
+    - name: Decide merge, repair or close
       if: steps.snapshot.outputs.pr != ''
       id: review
       shell: bash
       env:
         CODEX_ACCESS_TOKEN: ${{ inputs.codex-token }}
+        ORG_READ_TOKEN: ${{ steps.org-read.outputs.token }}
         CHACK_DISABLE_CODEX_NATIVE_WEB: '1'
         CHACK_CODEX_EXEC_TIMEOUT_SECONDS: '1200'
-      run: |
-        "$RUNNER_TEMP/pr-review-venv/bin/python" "$GITHUB_ACTION_PATH/review.py" review
-    - name: Verify the reviewed revision and apply the decision
+      run: '"$RUNNER_TEMP/pr-review-venv/bin/python" "$GITHUB_ACTION_PATH/review.py" review'
+    - name: Mint the publishing App token
+      if: inputs.phase == 'publish' && inputs.apply == 'true'
+      id: app
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ inputs.app-client-id }}
+        private-key: ${{ inputs.app-private-key }}
+        owner: ${{ github.repository_owner }}
+        repositories: ${{ github.event.repository.name }}
+    - name: Mint the sweep App token
+      if: inputs.phase == 'sweep'
+      id: sweep-app
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ inputs.app-client-id }}
+        private-key: ${{ inputs.app-private-key }}
+        owner: ${{ github.repository_owner }}
+    - name: Start reviews for idle pull requests
+      if: inputs.phase == 'sweep'
+      shell: bash
+      env:
+        PR_REVIEW_GITHUB_TOKEN: ${{ steps.sweep-app.outputs.token }}
+      run: python3 "$GITHUB_ACTION_PATH/review.py" sweep
+    - name: Apply the decision
       if: inputs.phase == 'publish'
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
-        PR_REVIEW_GITHUB_TOKEN: ${{ inputs.merge-token }}
+        PR_REVIEW_GITHUB_TOKEN: ${{ steps.app.outputs.token }}
         REVIEW_PR: ${{ inputs.pr }}
-        REVIEW_VALIDATION_CHECK: ${{ inputs.validation-check }}
         REVIEW_DECISION: ${{ inputs.decision }}
         REVIEW_APPLY: ${{ inputs.apply }}
+        REVIEW_ATTEMPT: ${{ inputs.attempt }}
       run: python3 "$GITHUB_ACTION_PATH/review.py" publish

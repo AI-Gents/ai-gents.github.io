@@ -75,5 +75,5 @@ jobs:
           from review import pr_state
 
           _, status = pr_state(os.environ["GITHUB_REPOSITORY"], os.environ["REVIEW_PR"])
-          assert any(row.get("name") == "PR validation" for row in status["statusCheckRollup"])
+          assert any(row["name"] == "PR validation" for row in status["checks"])
           PYTHON

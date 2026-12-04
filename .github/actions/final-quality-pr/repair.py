@@ -1,10 +1,10 @@
-"""Translate bounded text edits into a GitHub commit on the exact PR head."""
+"""Turn bounded text edits into one GitHub commit on the exact reviewed PR head."""
 
 import base64
 
-MAX_EDITS = 4
-MAX_EDIT_BYTES = 24_000
-MAX_FILE_BYTES = 64_000
+MAX_EDITS = 8
+MAX_EDIT_BYTES = 60_000
+MAX_FILE_BYTES = 1_000_000
 
 COMMIT = """
 mutation($input: CreateCommitOnBranchInput!) {
@@ -17,91 +17,92 @@ def repair_marker(number):
     return f"Final quality review repair for PR #{number}"
 
 
+def protected_path(path):
+    """Workflow, ownership and agent-policy files are never edited by a repair."""
+    name = path.rsplit("/", 1)[-1]
+    return path.startswith(".github/") or name in {"AGENTS.md", "CODEOWNERS"}
+
+
 def editable_path(path):
     parts = path.split("/")
     return (
         0 < len(path) <= 400
-        and all(part not in {"", ".", ".."} and not part.startswith(".") for part in parts)
+        and all(part not in {"", ".", ".."} for part in parts)
+        and not parts[0].startswith(".git")
         and all(c.isprintable() and c not in {"\\", ":"} for c in path)
-        and parts[-1] not in {"AGENTS.md", "CODEOWNERS"}
+        and not protected_path(path)
     )
 
 
 def collect_edits(raw):
     if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_EDITS:
-        raise ValueError("A repair requires one to four text edits.")
+        raise ValueError(f"A repair needs one to {MAX_EDITS} edits.")
     for edit in raw:
         if (not isinstance(edit, dict) or edit.keys() != {"path", "before", "after"}
                 or not all(isinstance(value, str) for value in edit.values())
-                or not editable_path(edit["path"]) or edit["before"] == edit["after"]):
-            raise ValueError("Invalid repair edit.")
+                or edit["before"] == edit["after"]):
+            raise ValueError("Each edit needs path, before and a different after text.")
+        if not editable_path(edit["path"]):
+            raise ValueError(f"{edit['path']} cannot be edited by a repair (workflow, policy or invalid path).")
     if sum(len(value.encode()) for edit in raw for value in edit.values()) > MAX_EDIT_BYTES:
-        raise ValueError("Repair exceeds the edit budget.")
-    if len({edit["path"] for edit in raw}) != len(raw):
-        raise ValueError("Use one replacement per file.")
+        raise ValueError("The repair exceeds the edit size budget.")
     return raw
 
 
-def tree_entry(gh, endpoint, tree, path, cache):
-    parts = path.split("/")
-    for index, part in enumerate(parts):
-        if tree not in cache:
-            data = gh("api", f"{endpoint}/git/trees/{tree}")
-            if data["truncated"]:
-                raise ValueError("The PR tree is incomplete.")
-            cache[tree] = {node["path"]: node for node in data["tree"]}
-        entry = cache[tree].get(part)
-        if index == len(parts) - 1 or entry is None:
-            return entry
-        if entry["type"] != "tree":
-            raise ValueError("The repair path traverses a non-directory.")
-        tree = entry["sha"]
-    raise ValueError("Invalid repair path.")
+def apply_edits(edits, load):
+    """Apply edits in order; `load(path)` returns head text or None for a missing file."""
+    files = {}
+    for edit in edits:
+        path, before, after = edit["path"], edit["before"], edit["after"]
+        if path not in files:
+            files[path] = load(path)
+        source = files[path]
+        if source is None:
+            if before:
+                raise ValueError(f"{path} does not exist at the PR head; create it with an empty before.")
+            files[path] = after
+            continue
+        if not before:
+            raise ValueError(f"{path} already exists; give the exact text to replace.")
+        if source.count(before) != 1:
+            raise ValueError(f"The before text must match exactly once in {path} "
+                             f"(it matched {source.count(before)} times).")
+        files[path] = source.replace(before, after, 1)
+    for path, text in files.items():
+        if "\0" in text or len(text.encode()) > MAX_FILE_BYTES:
+            raise ValueError(f"{path} is not a text file within the size budget.")
+    return files
 
 
-def replacement(gh, endpoint, tree, cache, edit, changed):
-    path = edit["path"]
-    entry = tree_entry(gh, endpoint, tree, path, cache)
-    before, after = edit["before"], edit["after"]
-    if entry is None:
-        if before or not path.startswith("tests/"):
-            raise ValueError("New repair files belong under tests/.")
-        result = after
-    else:
-        if path not in changed or entry["mode"] != "100644" or not before:
-            raise ValueError("Repairs may edit only regular files in the PR diff.")
-        blob = gh("api", f"{endpoint}/git/blobs/{entry['sha']}")
-        if blob["size"] > MAX_FILE_BYTES or blob["encoding"] != "base64":
-            raise ValueError("The repair file exceeds the text-file budget.")
-        source = base64.b64decode(blob["content"]).decode("utf-8")
-        if "\0" in source or source.count(before) != 1:
-            raise ValueError("The expected text must match exactly once.")
-        result = source.replace(before, after, 1)
-    if "\0" in result or len(result.encode()) > MAX_FILE_BYTES:
-        raise ValueError("The updated file exceeds the text-file budget.")
-    return {"path": path, "contents": base64.b64encode(result.encode()).decode("ascii")}
+def head_loader(gh, repo, head):
+    def load(path):
+        try:
+            item = gh("api", f"repos/{repo}/contents/{path}?ref={head}", attempts=2)
+        except RuntimeError as exc:
+            if "404" in getattr(exc, "output", ""):
+                return None
+            raise
+        if not isinstance(item, dict) or item.get("type") != "file" or item.get("encoding") != "base64":
+            raise ValueError(f"{path} is not a regular text file.")
+        return base64.b64decode(item["content"]).decode("utf-8")
+    return load
 
 
-def commit_repair(gh, repo, number, pr, edits, token):
-    endpoint = f"repos/{repo}"
+def commit_repair(gh, repo, number, pr, edits, reason, token):
     head = pr["head"]["sha"]
-    branch = pr["head"]["ref"]
     head_repo = pr["head"]["repo"]
-    if not head_repo or head_repo["full_name"] != repo or branch == pr["base"]["ref"]:
-        raise ValueError("The reviewer can repair a PR branch in this repository.")
-    commit = gh("api", f"{endpoint}/git/commits/{head}")
-    if commit["message"].splitlines()[:1] == [repair_marker(number)]:
-        raise ValueError("The reviewer has already attempted one repair.")
-    changed = gh("api", f"{endpoint}/pulls/{number}/files?per_page={pr['changed_files']}")
-    if len(changed) != pr["changed_files"]:
-        raise ValueError("The PR file list changed before repair.")
-    paths = {item["filename"] for item in changed if item["status"] != "removed"}
-    cache = {}
-    files = [replacement(gh, endpoint, commit["tree"]["sha"], cache, edit, paths) for edit in edits]
+    if not head_repo or head_repo["full_name"] != repo or pr["head"]["ref"] == pr["base"]["ref"]:
+        raise ValueError("only branches of this repository can be repaired")
+    files = apply_edits(collect_edits(edits), head_loader(gh, repo, head))
     payload = {"query": COMMIT, "variables": {"input": {
-        "branch": {"repositoryNameWithOwner": repo, "branchName": branch},
+        "branch": {"repositoryNameWithOwner": repo, "branchName": pr["head"]["ref"]},
         "expectedHeadOid": head,
-        "message": {"headline": repair_marker(number)},
-        "fileChanges": {"additions": files},
+        "message": {"headline": repair_marker(number), "body": reason},
+        "fileChanges": {"additions": [
+            {"path": path, "contents": base64.b64encode(text.encode()).decode("ascii")}
+            for path, text in files.items()]},
     }}}
-    return gh("api", "graphql", token=token, payload=payload)["data"]["createCommitOnBranch"]["commit"]
+    result = gh("api", "graphql", token=token, payload=payload)
+    if result.get("errors"):
+        raise ValueError(result["errors"][0].get("message", "GitHub rejected the commit"))
+    return result["data"]["createCommitOnBranch"]["commit"]
