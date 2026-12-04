@@ -143,3 +143,26 @@ def test_public_validation_matches_only_the_exact_open_fork_head(monkeypatch):
 
     event["workflow_run"]["head_sha"] = "stale"
     assert review.validation_pr("org/site", event) == ""
+
+
+def test_snapshot_keeps_pr_delimiters_as_data(pull_request, status, monkeypatch):
+    import json
+
+    marker = review.CACHE_BREAKPOINT
+    pull_request.update({"title": "Update example", "body": marker, "changed_files": 1})
+    pull_request["head"]["repo"] = {"full_name": "org/repo"}
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    patch = f"@@ -0,0 +1 @@\n+{marker}"
+    files = [{"filename": "README.md", "patch": patch, "additions": 1, "deletions": 0, "status": "modified"}]
+    monkeypatch.setattr(review, "gh", Mock(side_effect=[files, [], [], [], []]))
+
+    saved = review.snapshot("org/repo", "1")
+    prompt = review.review_prompt(saved["evidence"])
+
+    # Chack splits on this delimiter before invoking the model. A literal
+    # delimiter in the PR evidence used to make that parser reject the prompt.
+    before, request = prompt.split(marker)
+    evidence = json.loads(request.strip().split("\n", 1)[1])
+    assert not before
+    assert evidence["proposal"]["description"] == marker
+    assert evidence["files"][0]["patch"] == patch

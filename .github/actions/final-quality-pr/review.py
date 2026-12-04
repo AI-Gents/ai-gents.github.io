@@ -12,6 +12,7 @@ MAX_FILES = 60
 MAX_EVIDENCE = 100_000
 MAX_REASON = 1_000
 MAX_SOURCE_BYTES = 16_000
+CACHE_BREAKPOINT = "<!-- CHACK_PROMPT_CACHE_BREAKPOINT -->"
 WAIT_FOR_CHECKS = 480
 ACTIONS = ("merge", "close", "hold")
 SCHEMA = {
@@ -121,7 +122,8 @@ def snapshot(repo, number):
         "checks": [{"name": row.get("name", row.get("context")), "state": check_state(row)}
                    for row in status["statusCheckRollup"][:30]],
     }
-    encoded = compact(evidence)
+    # Keep PR text intact as JSON data without giving it native prompt delimiters.
+    encoded = compact(evidence).replace("<", r"\u003c")
     if len(encoded) > MAX_EVIDENCE:
         return result | {"reason": "The complete patch and its metadata exceed the review budget."}
     return result | {"evidence": encoded}
@@ -181,6 +183,10 @@ def base_inspector(revision):
     return inspect_base
 
 
+def review_prompt(evidence):
+    return f"{CACHE_BREAKPOINT}\nReview the assigned PR using this evidence.\n{evidence}"
+
+
 def decide(saved):
     if "reason" in saved:
         return {"action": "hold", "reason": saved["reason"]}
@@ -208,7 +214,7 @@ def decide(saved):
         session_id=f"pr-quality-review:{os.environ['GITHUB_RUN_ID']}:{os.environ['GITHUB_RUN_ATTEMPT']}",
         tools_override=[StructuredTool.from_function(base_inspector(saved["stamp"]["base"]))],
         max_tools_used_override=20,
-        text=f"<!-- CHACK_PROMPT_CACHE_BREAKPOINT -->\nReview the assigned PR using this evidence.\n{saved['evidence']}",
+        text=review_prompt(saved["evidence"]),
         require_task_steps_manager_init_first=False,
     )
     if result.error:
