@@ -188,6 +188,12 @@ def test_repaired_or_conflicting_heads_cannot_be_repaired_again(pull_request, st
         "repair": "the branch lives in a fork"}
 
 
+def test_a_head_that_never_ran_checks_cannot_be_merged(pull_request, status):
+    status["checks"] = []
+    assert review.decision_rules(pull_request, status, "org/repo", "1", "Fix") == {
+        "merge": "no check ran on this head; a new commit (a repair) runs them"}
+
+
 def test_outside_authors_cannot_get_a_merge_unless_a_maintainer_starts_the_review(monkeypatch, pull_request, status):
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_target")
     pull_request["author_association"] = "CONTRIBUTOR"

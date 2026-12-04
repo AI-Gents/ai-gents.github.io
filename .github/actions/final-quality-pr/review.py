@@ -220,6 +220,8 @@ def decision_rules(pr, status, repo, number, head_commit_message):
         blocked["merge"] = "failed checks: " + ", ".join(sorted(set(failures)))
     elif status["mergeable"] == "CONFLICTING":
         blocked["merge"] = "the branch conflicts with main"
+    elif not status["checks"]:
+        blocked["merge"] = "no check ran on this head; a new commit (a repair) runs them"
     maintainer_started = (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
                           and not os.environ.get("GITHUB_ACTOR", "[bot]").endswith("[bot]"))
     trusted = pr.get("author_association") in TRUSTED_AUTHORS or maintainer_started
