@@ -139,6 +139,8 @@ def validate_decision(decision):
 
 def base_inspector(revision):
     """Expose bounded, literal Git reads of the reviewed base revision."""
+    from agents import function_tool
+
     if not re.fullmatch(r"[a-f0-9]{40}", revision):
         raise ValueError("Invalid base revision")
 
@@ -180,7 +182,7 @@ def base_inspector(revision):
         text = output[:MAX_SOURCE_BYTES].decode(errors="replace").replace(revision + ":", "")
         return text + ("\n[byte limit reached]" if len(output) > MAX_SOURCE_BYTES else "")
 
-    return inspect_base
+    return function_tool(inspect_base)
 
 
 def review_prompt(evidence):
@@ -192,7 +194,6 @@ def decide(saved):
         return {"action": "hold", "reason": saved["reason"]}
     from chack_agent import AgentConfig, Chack, ChackConfig, CredentialsConfig, LoggingConfig
     from chack_agent import ModelConfig, SessionConfig, ToolsConfig
-    from langchain_core.tools import StructuredTool
 
     token = os.environ.get("CODEX_ACCESS_TOKEN")
     if not token:
@@ -212,7 +213,7 @@ def decide(saved):
     )
     result = Chack(config).run(
         session_id=f"pr-quality-review:{os.environ['GITHUB_RUN_ID']}:{os.environ['GITHUB_RUN_ATTEMPT']}",
-        tools_override=[StructuredTool.from_function(base_inspector(saved["stamp"]["base"]))],
+        tools_override=[base_inspector(saved["stamp"]["base"])],
         max_tools_used_override=20,
         text=review_prompt(saved["evidence"]),
         require_task_steps_manager_init_first=False,

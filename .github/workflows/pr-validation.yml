@@ -58,5 +58,5 @@ jobs:
       - name: Test the shared review action
         run: |
           python3 -m venv "$RUNNER_TEMP/reviewer-test"
-          "$RUNNER_TEMP/reviewer-test/bin/python" -m pip install pytest
+          "$RUNNER_TEMP/reviewer-test/bin/python" -m pip install pytest openai-agents
           "$RUNNER_TEMP/reviewer-test/bin/python" -m pytest -q -p no:cacheprovider .github/actions/final-quality-pr/tests

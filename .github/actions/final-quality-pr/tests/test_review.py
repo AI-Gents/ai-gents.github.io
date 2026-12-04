@@ -102,7 +102,11 @@ def test_manual_preview_does_not_write_to_github(monkeypatch, pull_request, stat
 
 
 def test_base_tool_reads_reviewed_revision_and_ignores_checkout_edits(tmp_path, monkeypatch):
+    import asyncio
+    import json
     import subprocess
+
+    from agents.tool_context import ToolContext
 
     def git(*args):
         return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()
@@ -116,11 +120,16 @@ def test_base_tool_reads_reviewed_revision_and_ignores_checkout_edits(tmp_path, 
     source.write_text("answer = 43\n")
     monkeypatch.chdir(tmp_path)
 
-    inspect = review.base_inspector(revision)
+    tool = review.base_inspector(revision)
 
-    assert inspect("module.py").splitlines() == ["1: answer = 42"]
-    assert inspect(".", "answer").splitlines() == ["module.py:1:answer = 42"]
-    assert "relative" in inspect("../outside")
+    def invoke(path, query=""):
+        arguments = json.dumps({"path": path, "query": query, "first_line": 1})
+        context = ToolContext(context=None, tool_name=tool.name, tool_call_id="test", tool_arguments=arguments)
+        return asyncio.run(tool.on_invoke_tool(context, arguments))
+
+    assert invoke("module.py").splitlines() == ["1: answer = 42"]
+    assert invoke(".", "answer").splitlines() == ["module.py:1:answer = 42"]
+    assert "relative" in invoke("../outside")
 
 
 def test_public_validation_matches_only_the_exact_open_fork_head(monkeypatch):
