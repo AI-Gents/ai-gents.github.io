@@ -28,4 +28,4 @@ A repair may update regular text files already in a PR's diff and add regression
 The publisher commits against the expected head in one atomic GitHub mutation.
 Validation and review run again on the repaired head.
 
-Temporary draft for the final review workflow smoke test.
+Temporary draft for the final review workflow smoke test, updated to exercise re-review.
