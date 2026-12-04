@@ -1,0 +1,72 @@
+name: Final quality PR
+run-name: Final quality review ${{ inputs.pr || format('{0}/{1}', github.event.workflow_run.head_repository.id, github.event.workflow_run.head_branch) }}
+
+on:
+  workflow_run:
+    workflows: [PR validation]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number to review
+        type: number
+        required: true
+      apply:
+        description: Publish review decisions from this manual run
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: final-quality-pr-${{ inputs.pr || format('{0}/{1}', github.event.workflow_run.head_repository.id, github.event.workflow_run.head_branch) }}
+  cancel-in-progress: false
+
+jobs:
+  review:
+    if: ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') || (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 32
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
+    outputs:
+      pr: ${{ steps.review.outputs.pr }}
+      decision: ${{ steps.review.outputs.decision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 32
+          persist-credentials: false
+      - uses: Axcalon/ai-gents.github.io/.github/actions/final-quality-pr@e44bfc8c1d780860d4ee54649cf44e18899a8869
+        id: review
+        with:
+          phase: review
+          pr: ${{ inputs.pr }}
+          github-token: ${{ github.token }}
+          codex-token: ${{ secrets.CODEX_ACCESS_TOKEN }}
+          validation-check: PR validation
+
+  publish:
+    needs: review
+    if: needs.review.outputs.pr != '' && needs.review.outputs.decision != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+      checks: read
+      statuses: read
+    steps:
+      - uses: Axcalon/ai-gents.github.io/.github/actions/final-quality-pr@e44bfc8c1d780860d4ee54649cf44e18899a8869
+        with:
+          phase: publish
+          pr: ${{ needs.review.outputs.pr }}
+          github-token: ${{ github.token }}
+          merge-token: ${{ secrets.PR_REVIEW_GITHUB_TOKEN }}
+          validation-check: PR validation
+          decision: ${{ needs.review.outputs.decision }}
+          apply: ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') || inputs.apply }}
