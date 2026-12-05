@@ -20,7 +20,7 @@
 
 ## Caller setup
 
-Each repository's `.github/workflows/pr-review.yml` (workflow name `Final quality PR`) triggers on `pull_request_target`, on `workflow_run` of its CI workflows (same-repository heads only: fork runs carry no PR number for the per-PR concurrency group), and on `workflow_dispatch` (`pr`, `apply`, `attempt`), with job permissions `actions: write` (flaky reruns, requeues) plus read on contents, pull requests, checks and statuses. It passes `secrets.CODEX_ACCESS_TOKEN`, `vars.FINAL_QUALITY_PR_CLIENT_ID` and `secrets.FINAL_QUALITY_PR_APP_KEY` (organization-level, selected repositories).
+Each repository's `.github/workflows/pr-review.yml` (workflow name `Final quality PR`) triggers on `pull_request_target` (reopened, ready_for_review, edited; new commits are reviewed when their CI completes, never on the push, so a slower CI workflow is always registered first), on `workflow_run` of its CI workflows (same-repository heads only: fork runs carry no PR number for the per-PR concurrency group), and on `workflow_dispatch` (`pr`, `apply`, `attempt`), with job permissions `actions: write` (flaky reruns, requeues) plus read on contents, pull requests, checks and statuses. It passes `secrets.CODEX_ACCESS_TOKEN`, `vars.FINAL_QUALITY_PR_CLIENT_ID` and `secrets.FINAL_QUALITY_PR_APP_KEY` (organization-level, selected repositories).
 
 The GitHub App needs Contents, Pull requests, Workflows (to merge PRs that change workflows) and Actions (sweep dispatch) write, Metadata read, webhooks disabled, installed on the reviewed repositories.
 
