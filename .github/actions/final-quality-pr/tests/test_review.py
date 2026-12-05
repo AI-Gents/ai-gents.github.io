@@ -217,6 +217,24 @@ def test_snapshot_reruns_a_failed_job_once_before_judging_it(monkeypatch, pull_r
     assert review.rerun_flaky("org/repo", status) == []
 
 
+@pytest.mark.parametrize("refusal, judged", [
+    ("HTTP 403: Unable to retry this workflow run because it was created over a month ago", True),
+    ("HTTP 422: This workflow run cannot be retried", True),
+    ("HTTP 403: Resource not accessible by integration", False),
+])
+def test_a_refused_rerun_is_judged_as_a_failure(monkeypatch, pull_request, status, refusal, judged):
+    status["checks"] = [check("tests", "FAILURE", job=55)]
+    github = FakeGitHub({"actions/jobs/55": {"run_id": 9, "run_attempt": 1},
+                         "runs/9/rerun-failed-jobs": review.GitHubError("gh api failed", refusal)})
+    monkeypatch.setattr(review, "gh", github)
+
+    if judged:
+        assert review.rerun_flaky("org/repo", status) == []
+    else:
+        with pytest.raises(review.GitHubError):
+            review.rerun_flaky("org/repo", status)
+
+
 @pytest.fixture
 def repository(tmp_path, monkeypatch):
     """A real Git history: base commit, then a PR head commit."""

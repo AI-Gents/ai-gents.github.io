@@ -219,7 +219,13 @@ def rerun_flaky(repo, status):
         job = gh("api", f"repos/{repo}/actions/jobs/{row['job']}")
         if job.get("run_attempt", 1) > 1 or job["run_id"] in rerun:
             continue
-        gh("api", "--method", "POST", f"repos/{repo}/actions/runs/{job['run_id']}/rerun-failed-jobs")
+        try:
+            gh("api", "--method", "POST", f"repos/{repo}/actions/runs/{job['run_id']}/rerun-failed-jobs")
+        except GitHubError as exc:
+            # GitHub refuses reruns of old or non-rerunnable runs; judge that failure as it stands.
+            if re.search(r"HTTP (403|409|422)", exc.output) and "Resource not accessible" not in exc.output:
+                continue
+            raise
         rerun.append(job["run_id"])
     return rerun
 
