@@ -370,6 +370,31 @@ def test_a_refused_rerun_is_judged_as_a_failure(monkeypatch, pull_request, statu
             review.rerun_flaky("org/repo", status)
 
 
+@pytest.mark.parametrize("answer, judged", [
+    ("HTTP 404: Not Found", True), ("HTTP 410: Gone", True), ("HTTP 403: Resource not accessible by integration", False),
+])
+def test_a_job_that_no_longer_exists_is_judged_as_a_failure(monkeypatch, status, answer, judged):
+    status["checks"] = [check("tests", "FAILURE", job=55)]
+    monkeypatch.setattr(review, "gh", FakeGitHub({"actions/jobs/55": review.GitHubError("gh api failed", answer)}))
+
+    if judged:
+        assert review.rerun_flaky("org/repo", status) == []
+    else:
+        with pytest.raises(review.GitHubError):
+            review.rerun_flaky("org/repo", status)
+
+
+def test_more_failures_than_the_log_budget_still_cap_every_tail(monkeypatch, status):
+    status["checks"] = [check(f"job {n}", "FAILURE", job=n) for n in range(1, review.MAX_LOG_TOTAL + 2)]
+    log = Mock(returncode=0, stdout=b"FAILED: the real cause\n" * 50, stderr=b"")
+    monkeypatch.setattr(review.subprocess, "run", lambda *a, **k: log)
+
+    logs = review.failure_logs("org/repo", status)
+
+    assert len(logs) == len(status["checks"])
+    assert sum(len(row["log_tail"]) for row in logs) <= review.MAX_LOG_TOTAL
+
+
 @pytest.fixture
 def repository(tmp_path, monkeypatch):
     """A real Git history: base commit, then a PR head commit."""

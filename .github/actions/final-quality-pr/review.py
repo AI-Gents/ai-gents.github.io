@@ -230,7 +230,12 @@ def rerun_flaky(repo, status):
     for row in failed_checks(status):
         if not row.get("job"):
             continue
-        job = gh("api", f"repos/{repo}/actions/jobs/{row['job']}")
+        try:
+            job = gh("api", f"repos/{repo}/actions/jobs/{row['job']}")
+        except GitHubError as exc:
+            if re.search(r"HTTP (404|410)", exc.output):  # expired or deleted: judge the failure as it stands
+                continue
+            raise
         if job.get("run_attempt", 1) > 1 or job["run_id"] in rerun:
             continue
         try:
@@ -266,7 +271,7 @@ def failure_logs(repo, status):
         text = text.split("Post job cleanup.", 1)[0]
         lines = [re.sub(r"\x1b\[[0-9;]*m", "", re.sub(r"^\S+Z ", "", line)) for line in text.splitlines()]
         lines = [line for line in lines if line.strip() and not line.startswith("##[group]")]
-        body = "\n".join(lines)[-tail:]
+        body = "\n".join(lines)[-tail:] if tail else ""  # [-0:] would be the whole log
         if not body:
             # Say why, so a missing log is never mistaken for a missing failure.
             body = f"No log available ({problem})."
