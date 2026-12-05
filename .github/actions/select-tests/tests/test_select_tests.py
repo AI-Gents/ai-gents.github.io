@@ -33,6 +33,8 @@ LAYOUT = {
     "tests/test_templates.py": "from app.templates import load\n",
     "tests/test_loader.py": "import app.loader\n",
     "tests/test_docs.py": "README = open('README.md').read()\n",
+    "tests/test_terraform.py": "from pathlib import Path\nFILES = Path('.').glob('*.tf')\n",
+    "main.tf": "resource {}\n",
     "tests/helpers.py": "from app.core import f\n",
     "README.md": "docs\n",
     "docs/guide.md": "guide\n",
@@ -58,6 +60,12 @@ def test_docs_nothing_reads_run_no_test_and_a_read_doc_runs_its_reader(tmp_path)
     root = repo(tmp_path, LAYOUT)
     assert chosen(root, "docs/guide.md") == []
     assert chosen(root, "README.md") == ["tests/test_docs.py"]
+
+
+def test_a_test_that_globs_an_extension_checks_every_such_file(tmp_path):
+    root = repo(tmp_path, LAYOUT)
+    assert chosen(root, "main.tf") == ["tests/test_terraform.py"]
+    assert chosen(root, "app/agent_chack.yaml") == ["tests/test_prompt.py"]  # app/loader.py's "**/*.yaml" is generic
 
 
 def test_deleting_a_module_runs_the_tests_that_imported_it(tmp_path):
