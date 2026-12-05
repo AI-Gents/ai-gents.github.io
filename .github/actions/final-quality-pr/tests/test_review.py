@@ -211,6 +211,18 @@ def test_a_log_that_cannot_be_read_says_why(monkeypatch, status, result, cause):
     assert row["log_tail"].startswith("No log available (") and cause in row["log_tail"]
 
 
+def test_unreadable_logs_stay_within_the_budget(monkeypatch, status):
+    status["checks"] = ([check(f"job {n}", "FAILURE", job=n) for n in range(1, 301)]
+                        + [check(f"external {n}", "FAILURE") for n in range(300)])
+    refusal = Mock(returncode=1, stdout=b"", stderr=("HTTP 403: " + "denied " * 60).encode())
+    monkeypatch.setattr(review.subprocess, "run", lambda *a, **k: refusal)
+
+    logs = review.failure_logs("org/repo", status)
+
+    assert len(logs) == 600 and all(row["log_tail"].startswith("No log") for row in logs)
+    assert sum(len(row["log_tail"]) for row in logs) <= review.MAX_LOG_TOTAL
+
+
 @pytest.mark.parametrize("gh_knows_the_flag", [True, False])
 def test_a_coloured_log_is_read_with_any_gh_version(monkeypatch, status, gh_knows_the_flag):
     status["checks"] = [check("tests", "FAILURE", job=7)]

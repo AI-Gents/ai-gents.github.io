@@ -271,6 +271,7 @@ def failure_logs(repo, status):
             # Say why, so a missing log is never mistaken for a missing failure.
             body = f"No log available ({problem})."
             print(f"{row['name']}: {body}", flush=True)
+            body = body[:tail]  # the reason shares the same budget as a log
         logs.append({"check": row["name"], "log_tail": body})
     return logs
 
