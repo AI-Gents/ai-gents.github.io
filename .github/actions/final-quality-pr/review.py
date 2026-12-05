@@ -15,7 +15,7 @@ import sys
 import time
 from urllib.parse import quote
 
-from repair import apply_edits, collect_edits, commit_repair, protected_path, repair_marker
+from repair import MAX_FILE_BYTES, apply_edits, collect_edits, commit_repair, protected_path, repair_marker
 
 REVIEW_MODEL = "gpt-5.6-sol"
 
@@ -456,6 +456,9 @@ def snapshot(repo, number):
                           "the review starts again when they complete."}
 
     head = pr["head"]["sha"]
+    if awaiting_author(repo, pr):
+        return {"reason": "The repair decided for this head could not be committed and is posted on the PR; "
+                          "it is reviewed again after a push or a new comment."}
     compare = gh("api", f"repos/{repo}/compare/{pr['base']['sha']}...{head}?per_page=1")
     merge_base = compare["merge_base_commit"]["sha"]
     main = pr["base"]["sha"]  # the default branch tip this review is fingerprinted against
@@ -758,12 +761,24 @@ def organization_tools(repo, token):
 
 
 def precheck_repair(head, edits):
-    """Apply the proposed edits to the head files locally so a bad match is caught before publishing."""
+    """Apply the proposed edits to the head files locally, with the limits GitHub's commit path has,
+    so an edit that could not be committed is redecided instead of reaching publication."""
     def load(path):
         try:
-            return git("show", f"{head}:{path}", binary=True, timeout=20).decode("utf-8")
+            entry = git("ls-tree", "-l", head, "--", path, timeout=20).strip()
         except subprocess.SubprocessError:
+            entry = ""
+        if not entry:
             return None
+        mode, kind, _sha, size = entry.split("\t", 1)[0].split()
+        if kind != "blob" or mode not in {"100644", "100755"}:
+            raise ValueError(f"{path} is not a regular file (a symlink, submodule or directory); a repair cannot edit it.")
+        if int(size) > MAX_FILE_BYTES:
+            raise ValueError(f"{path} is larger than {MAX_FILE_BYTES} bytes; a repair cannot edit it.")
+        try:
+            return git("show", f"{head}:{path}", binary=True, timeout=20).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{path} is not UTF-8 text; a repair cannot edit it.") from exc
     apply_edits(edits, load)
 
 
@@ -886,6 +901,22 @@ def close_pr(repo, number, reason, head, token):
     return True
 
 
+def unapplied_marker(head):
+    return f"<!-- final-quality-unapplied-repair {head} -->"
+
+
+def awaiting_author(repo, pr):
+    """True when the newest comment is this reviewer's uncommittable repair for the current head:
+    deciding again on the same evidence would only repeat it, so a review waits for a push or a reply."""
+    latest = newest(f"repos/{repo}/issues/{pr['number']}/comments", pr.get("comments", 0), count=1)
+    if not latest:
+        return False
+    row = latest[0]
+    # Only a GitHub App can post as a Bot, so a person cannot quote the marker to stop reviews.
+    return ((row.get("user") or {}).get("type") == "Bot" and bool(row.get("performed_via_github_app"))
+            and unapplied_marker(pr["head"]["sha"]) in (row.get("body") or ""))
+
+
 def unapplied_repair_body(reason, edits, cause):
     """The repair verdict with its edits quoted, bounded well under GitHub's 65,536-character comment limit."""
     parts = [f"Final quality review asks for a repair it could not commit automatically ({cause}).\n\n"
@@ -905,13 +936,18 @@ def unapplied_repair_body(reason, edits, cause):
 
 
 def post_unapplied_repair(repo, pr, reason, edits, cause, token):
-    number = pr["number"]
-    body = unapplied_repair_body(reason, edits, cause)
+    """Post the repair once for this head; returns False when a push landed first (nothing is left behind)."""
+    number, head = pr["number"], pr["head"]["sha"]
+    body = unapplied_repair_body(reason, edits, cause) + "\n" + unapplied_marker(head)
     latest = newest(f"repos/{repo}/issues/{number}/comments", pr.get("comments", 0), count=1)
     if latest and latest[0]["body"] == body:  # a retried publish does not repeat itself
-        return
+        return True
     # Sent on stdin, so a long body never meets the argument-size limit.
-    gh("api", "--method", "POST", f"repos/{repo}/issues/{number}/comments", payload={"body": body}, token=token)
+    posted = gh("api", "--method", "POST", f"repos/{repo}/issues/{number}/comments", payload={"body": body}, token=token)
+    if gh("api", endpoint(repo, number))["head"]["sha"] != head:  # edits for an older head must not linger
+        gh("api", "--method", "DELETE", f"repos/{repo}/issues/comments/{posted['id']}", token=token)
+        return False
+    return True
 
 
 def publish(repo, number, entry, apply):
@@ -954,7 +990,9 @@ def publish(repo, number, entry, apply):
             # file, a fork branch): leave it on the PR for its author instead of failing the run.
             cause = " ".join(str(exc).split())[:500]
             try:
-                post_unapplied_repair(repo, current, reason, decision["edits"], cause, token)
+                if not post_unapplied_repair(repo, current, reason, decision["edits"], cause, token):
+                    summary("Nothing applied: new commits arrived during the review; they get their own review.")
+                    return
             except GitHubError as posted:
                 raise RuntimeError(f"The repair could not be committed ({cause}) "
                                    f"nor explained on the PR ({posted})") from exc

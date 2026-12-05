@@ -618,6 +618,30 @@ def test_repair_that_does_not_match_the_head_is_redecided(repository):
     assert decision["edits"][0]["after"] == "return (text or '').strip()"
 
 
+def test_a_repair_github_could_not_commit_is_redecided_at_review_time(repository, monkeypatch):
+    base, head = repository
+    tree = Path.cwd()
+    (tree / "link.py").symlink_to("parser.py")
+    (tree / "huge.txt").write_text("y" * (repair.MAX_FILE_BYTES + 1))
+    subprocess.check_call(["git", "add", "link.py", "huge.txt"])
+    subprocess.check_call(["git", "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "more"])
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    answers = iter([
+        {"action": "repair", "reason": "Fix.", "edits": [{"path": "link.py", "before": "parser.py", "after": "x"}]},
+        {"action": "repair", "reason": "Fix.", "edits": [{"path": "huge.txt", "before": "y" * 10, "after": "z"}]},
+        {"action": "close", "reason": "Cannot be repaired here."},
+    ])
+    rejected = []
+
+    def model(prompt, *_):
+        rejected.append(prompt.rsplit("rejected: ", 1)[-1] if "rejected: " in prompt else "")
+        return next(answers)
+
+    with pytest.raises(RuntimeError, match="larger than"):  # both repairs are refused, never reaching publish
+        review.decide({"evidence": "{}", "blocked": {}, "head": head, "base": base}, model=model)
+    assert "link.py is not a regular file" in rejected[1]
+
+
 # ---------------------------------------------------------------- publication
 
 
@@ -967,6 +991,38 @@ def test_an_unapplied_repair_that_cannot_be_explained_fails_with_both_causes(
         review.publish("org/repo", "1", entry(pull_request, "repair", edits), True)
 
     assert "big.py is not a regular text file" in str(failure.value) and "HTTP 403: Forbidden" in str(failure.value)
+
+
+def test_a_push_while_the_repair_is_explained_withdraws_the_comment(monkeypatch, github_env, pull_request, status):
+    edits = [{"path": "big.py", "before": "x = 1", "after": "x = 2"}]
+    github = unappliable_repair(monkeypatch, pull_request, status, [])
+    pushed = dict(pull_request, head=dict(pull_request["head"], sha="c" * 40))
+    github.routes = {"--method DELETE": {}, **github.routes,
+                     "pulls/1": lambda *_: pushed if any(c["payload"] for c in github.calls) else pull_request}
+    monkeypatch.setattr(review, "gh", github)
+
+    review.publish("org/repo", "1", entry(pull_request, "repair", edits), True)
+
+    assert github.calls[-1]["args"][:4] == ("api", "--method", "DELETE", "repos/org/repo/issues/comments/9")
+    assert "new commits arrived" in github_env.read_text()
+
+
+@pytest.mark.parametrize("author, head, waits", [
+    ({"type": "Bot", "app": True}, "a" * 40, True),
+    ({"type": "Bot", "app": True}, "c" * 40, False),  # a push since the comment
+    ({"type": "User", "app": False}, "a" * 40, False),  # a person quoting the marker cannot stop reviews
+])
+def test_a_head_whose_repair_could_not_be_committed_waits_for_its_author(monkeypatch, pull_request, author, head, waits):
+    row = {"user": {"type": author["type"]}, "performed_via_github_app": {"slug": "r"} if author["app"] else None,
+           "body": "proposed edits\n" + review.unapplied_marker(head)}
+    monkeypatch.setattr(review, "gh", FakeGitHub({"issues/1/comments?": [row]}))
+    pull_request["comments"] = 1
+
+    assert review.awaiting_author("org/repo", pull_request) is waits
+
+    monkeypatch.setattr(review, "gh", FakeGitHub({"issues/1/comments?": [row, {"user": {"type": "User"}, "body": "done?"}]}))
+    pull_request["comments"] = 2
+    assert review.awaiting_author("org/repo", pull_request) is False  # a reply gets a new review
 
 
 def test_the_unapplied_repair_comment_stays_within_githubs_limit():
