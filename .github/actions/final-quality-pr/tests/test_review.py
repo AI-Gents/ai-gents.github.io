@@ -621,10 +621,11 @@ def test_repair_that_does_not_match_the_head_is_redecided(repository):
 # ---------------------------------------------------------------- publication
 
 
-def test_merge_pins_the_reviewed_head_and_records_the_reason_without_a_comment(
+def test_merge_pins_the_reviewed_head_and_explains_the_merge_in_a_comment(
         monkeypatch, github_env, pull_request, status):
     monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
-    github = FakeGitHub({"pulls/1/merge": {"merged": True}, "pulls/1": {"state": "closed", "merged": True}})
+    github = FakeGitHub({"pulls/1/merge": {"merged": True}, "issues/1/comments": {"id": 7},
+                         "pulls/1": {"state": "closed", "merged": True}})
     monkeypatch.setattr(review, "gh", github)
 
     review.publish("org/repo", "1", entry(pull_request, "merge"), True)
@@ -634,8 +635,22 @@ def test_merge_pins_the_reviewed_head_and_records_the_reason_without_a_comment(
     assert f"sha={'a' * 40}" in merge["args"] and "merge_method=squash" in merge["args"]
     assert "commit_message=Final quality review: Verified in parser.py." in merge["args"]
     assert merge["token"] == "app-token"
-    assert not any("comments" in " ".join(call["args"]) for call in github.calls)
+    comment = github.calls[-1]
+    assert comment["args"][:2] == ("api", "repos/org/repo/issues/1/comments") and comment["token"] == "app-token"
+    assert comment["args"][-1] == "body=Final quality review merged this PR: Verified in parser.py."
     assert "GitHub confirmed merge." in github_env.read_text()
+
+
+def test_a_merge_whose_comment_fails_is_still_reported_merged(monkeypatch, github_env, pull_request, status):
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    github = FakeGitHub({"pulls/1/merge": {"merged": True}, "issues/1/comments": review.GitHubError("gh", "HTTP 502"),
+                         "pulls/1": {"state": "closed", "merged": True}})
+    monkeypatch.setattr(review, "gh", github)
+
+    review.publish("org/repo", "1", entry(pull_request, "merge"), True)
+
+    assert "GitHub confirmed merge." in github_env.read_text()
+    assert "merge reason could not be posted" in github_env.read_text()
 
 
 def test_close_explains_once_then_closes(monkeypatch, github_env, pull_request, status):

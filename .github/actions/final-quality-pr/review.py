@@ -839,10 +839,13 @@ def requeue(repo, number, head, token):
        payload={"ref": branch, "inputs": inputs}, token=token)
 
 
+def comment_text(text):
+    return text.replace("@", "@" + chr(0x200b))  # a reason quoting @name must not notify that account
+
+
 def close_pr(repo, number, reason, head, token):
     """Explain once, then close; returns False when the PR moved to a new head first."""
-    body = (f"Final quality review closed this PR: {reason}\n\nPush a fix and reopen the PR to get a new review."
-            .replace("@", "@" + chr(0x200b)))
+    body = comment_text(f"Final quality review closed this PR: {reason}\n\nPush a fix and reopen the PR to get a new review.")
     pr = gh("api", endpoint(repo, number))
     if pr["head"]["sha"] != head:
         return False
@@ -926,6 +929,12 @@ def publish(repo, number, entry, apply):
     if confirmed["state"] != "closed" or confirmed["merged"] != (action == "merge"):
         raise RuntimeError(f"GitHub did not confirm the final {action} state.")
     summary(f"GitHub confirmed {action}.")
+    if action == "merge":  # the PR is merged either way; a lost comment must not fail the run
+        try:
+            gh("api", f"repos/{repo}/issues/{number}/comments", "-f",
+               f"body={comment_text(f'Final quality review merged this PR: {reason}')}", token=token)
+        except GitHubError as exc:
+            summary(f"The merge reason could not be posted as a comment: {exc.output[-200:]}")
 
 
 # ---------------------------------------------------------------- sweep
