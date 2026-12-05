@@ -1029,7 +1029,9 @@ def test_a_head_whose_repair_could_not_be_committed_waits_for_its_author(
     assert review.awaiting_author("org/repo", 1, "a" * 40, comments=1) is False  # no identity, no hold
 
 
-@pytest.mark.parametrize("answer", ["HTTP 503: Service Unavailable", "HTTP 403: API rate limit exceeded"])
+@pytest.mark.parametrize("answer", ["HTTP 503: Service Unavailable", "HTTP 403: API rate limit exceeded",
+                                    "error connecting to api.github.com: could not resolve host", "HTTP 401: Bad credentials",
+                                    "unexpected failure"])
 def test_a_repair_refused_by_an_outage_fails_for_a_retry_instead_of_being_posted(
         monkeypatch, github_env, pull_request, status, answer):
     import base64
@@ -1046,6 +1048,27 @@ def test_a_repair_refused_by_an_outage_fails_for_a_retry_instead_of_being_posted
         review.publish("org/repo", "1", entry(pull_request, "repair", [{"path": "parser.py", "before": "x = 1", "after": "x = 2"}]), True)
 
     assert not any("comments" in " ".join(call["args"]) for call in github.calls)
+
+
+@pytest.mark.parametrize("answer", ["GraphQL: A file exceeds the maximum size (createCommitOnBranch)",
+                                    "HTTP 422: Validation Failed"])
+def test_a_repair_github_rejects_for_good_is_posted(monkeypatch, github_env, pull_request, status, answer):
+    import base64
+
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    pull_request["comments"] = 0
+    github = FakeGitHub({
+        "contents/parser.py": {"type": "file", "encoding": "base64", "content": base64.b64encode(b"x = 1\n").decode()},
+        "graphql": review.GitHubError("gh api graphql", answer),
+        "issues/1/comments?": [], "issues/1/comments": {"id": 9},
+        "pulls/1": pull_request,
+    })
+    monkeypatch.setattr(review, "gh", github)
+
+    review.publish("org/repo", "1", entry(pull_request, "repair", [{"path": "parser.py", "before": "x = 1", "after": "x = 2"}]), True)
+
+    [posted] = [call for call in github.calls if call["payload"] is not None and "body" in call["payload"]]
+    assert answer.split(":")[0] in posted["payload"]["body"]
 
 
 def test_a_marker_quoted_inside_the_edits_holds_nothing(monkeypatch):

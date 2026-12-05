@@ -96,6 +96,12 @@ def transient(output):
     return bool(re.search(r"HTTP 5\d\d|HTTP 429|rate limit|timed? ?out|connection reset|EOF", output, re.I))
 
 
+def refused_for_good(output):
+    """GitHub rejected the request itself (bad input, conflict, too large), so retrying cannot help.
+    Anything else (network, DNS, outage, rate limit, credentials) is not known to be final."""
+    return not transient(output) and bool(re.search(r"HTTP (400|404|409|413|422)\b|^GraphQL: ", output, re.M))
+
+
 def rate_limit_wait(env, resource, cap=RATE_LIMIT_MAX_WAIT):
     """Seconds until the token's exhausted quota resets, capped so the job outlives the wait."""
     result = subprocess.run(["gh", "api", "rate_limit"], text=True, capture_output=True, env=env, timeout=30)
@@ -992,8 +998,8 @@ def publish(repo, number, entry, apply):
         try:
             commit = commit_repair(gh, repo, number, pr, decision["edits"], reason, token)
         except (ValueError, GitHubError) as exc:
-            if isinstance(exc, GitHubError) and transient(exc.output):
-                raise  # an outage or rate limit fails the run so a later review commits the repair
+            if isinstance(exc, GitHubError) and not refused_for_good(exc.output):
+                raise  # only a final rejection is explained; anything else fails so a later review retries
             current = gh("api", api)
             if current["head"]["sha"] != entry["head"]:
                 summary("Nothing applied: new commits arrived during the review; they get their own review.")
