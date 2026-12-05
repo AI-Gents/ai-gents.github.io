@@ -13,7 +13,7 @@
 ## Rules enforced in code
 
 - `merge` is not allowed with failed checks (a check pending longer than `STALE_CHECK_SECONDS` since its current attempt started or its suite last changed counts as failed `STALE`, so a stuck check ends in a decision instead of deferring forever), a conflicting branch or mergeability GitHub has not computed, no check on the head, or an author whose repository permission (`collaborators/{login}/permission`) is below write, unless a person with write access dispatched the review (a fresh review this reviewer starts for the same head keeps that authorization through `trusted_head`; a new head needs a new dispatch).
-- `repair` is not allowed for forks, conflicting branches, or a head that is already a repair. Repairs never edit `.github/`, `AGENTS.md` or `CODEOWNERS`.
+- `repair` is not allowed for forks, untrusted PRs (the same write-access rule as `merge`), conflicting branches, or a head that is already a repair. Repairs never edit `.github/`, `AGENTS.md` or `CODEOWNERS`.
 - Drafts and PRs not targeting the default branch are skipped.
 - Manual dispatches preview only unless `apply` is set.
 - Dispatches are not restricted to the default branch. Dispatching needs write access, and write access can already push a branch workflow that reads the same repository and organization secrets, so a ref check would add no protection. It would also stop maintainers from previewing a reviewer change from its branch.

@@ -402,8 +402,9 @@ def test_a_head_that_never_ran_checks_cannot_be_merged(pull_request, status):
 
 def test_outside_authors_cannot_get_a_merge_unless_a_maintainer_starts_the_review(monkeypatch, pull_request, status):
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_target")
-    pull_request["user"]["login"] = "outsider"
-    assert "no write access" in review.decision_rules(pull_request, status, "org/repo", "1", "Fix")["merge"]
+    pull_request["user"]["login"] = "outsider"  # a same-repository branch whose author lost write access
+    blocked = review.decision_rules(pull_request, status, "org/repo", "1", "Fix")
+    assert "no write access" in blocked["merge"] and "no write access" in blocked["repair"]
     monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
     monkeypatch.setenv("GITHUB_ACTOR", "final-quality-pr[bot]")  # the hourly sweep is not a maintainer
     assert "merge" in review.decision_rules(pull_request, status, "org/repo", "1", "Fix")

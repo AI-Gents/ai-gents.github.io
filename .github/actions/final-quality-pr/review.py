@@ -340,6 +340,10 @@ def decision_rules(pr, status, repo, number, head_commit_message, trusted=None):
     head_repo = pr["head"]["repo"]
     if not head_repo or head_repo["full_name"] != repo:
         blocked["repair"] = "the branch lives in a fork"
+    elif not trusted:
+        # A repair is an App-authored commit; an untrusted author must not steer one.
+        blocked["repair"] = ("the author has no write access; a maintainer can start a review "
+                             "from the Actions tab to allow repairing")
     elif head_commit_message.splitlines()[:1] == [repair_marker(number)]:
         blocked["repair"] = "the head commit is already a repair by this reviewer"
     elif status["mergeable"] == "CONFLICTING":
