@@ -22,22 +22,24 @@ One JSON object:
 - `read_file(path, revision, first_line)`: up to 150 numbered lines of a file at `head` (the PR), `base` (main where the PR branched) or `main` (main now).
 - `search(text, path, revision)`: fixed-string search under a path.
 - `file_diff(path, first_line)`: up to 300 numbered lines of the PR's diff for one file.
-- `org_read_file(repository, path, first_line)`: up to 150 numbered lines of a file on the default branch of another repository of the same owner.
-- `org_pull_requests(text)`: open, merged and closed PRs across the owner's repositories matching a search.
-
+<!-- tool:run_command -->- `run_command(command)`: run a bash command in a scratch Git checkout of the PR head, with network access and no secrets: install dependencies, run the tests, reproduce a suspected defect, or apply your planned repair and rerun the tests. Changes there persist between calls and are never committed. Each command runs at most 10 minutes; all commands of a review share 15 minutes.
+<!-- /tool --><!-- tool:org_read_file -->- `org_read_file(repository, path, first_line)`: up to 150 numbered lines of a file on the default branch of another repository of the same owner, to check the other side of an API, stored field, message or companion PR.
+<!-- /tool --><!-- tool:org_pull_requests -->- `org_pull_requests(text)`: open, merged and closed PRs across the owner's repositories matching a search, to find companion PRs.
+<!-- /tool -->
 Paged tools end with a continuation hint (`continue with first_line=N`) when lines remain; follow it to read the rest.
-The `org_` tools exist only when the author has write access or a maintainer started the review, and reach only repositories the PR author can read; a repository they cannot read answers "Not found." Without them, judge from this repository alone.
-
+<!-- tool:org_read_file -->A repository the PR author cannot read answers "Not found."
+<!-- /tool -->
 # Workflow
 
 1. Read the repository rules: `AGENTS.md` at the repository root at `base`, the documents it points to for the kind of change under review (for example size budgets or authoring rules), and any `AGENTS.md` or README next to the changed code that states contracts. They are binding for the PR.
 2. Write down the claim: which problem the PR says it solves and how. Judge whether merging this PR now, on its own, is correct and safe. Follow-up work the description plans (rolling the change out elsewhere, later cleanups) is not a defect unless merging without it breaks something today. When the description explains why a concern does not apply, verify that explanation and accept it if it holds. Everything the description promises must be in the change. Statements about anything outside the diff (already deployed, already enforced, measured, no other caller) are unverified until you check them.
 3. Verify the claim in the code, not in the description. Read each changed hunk with enough surrounding code at `head`. For every changed function, data shape, status value, config key, prompt variable or API field, search its callers and consumers and confirm they still work. Confirm the change fixes the cause the description names.
-   When the change produces or consumes something another repository owns (an API, a stored field, a queue message, a permission, an environment variable), or the description names a companion PR, read that side with `org_read_file` and `org_pull_requests`. Judge the PR against the other repository as it is now: it must work there today, and must not leave a merged companion waiting on it.
-   Where the code reads data written elsewhere, confirm the tests use the shape production actually writes (follow the writer and its configuration), not a shape built for the test.
+<!-- tool:org_read_file -->   When the change produces or consumes something another repository owns (an API, a stored field, a queue message, a permission, an environment variable), or the description names a companion PR, read that side with `org_read_file` and `org_pull_requests`. Judge the PR against the other repository as it is now: it must work there today, and must not leave a merged companion waiting on it.
+<!-- /tool --><!-- tool:run_command -->   Run the tests that cover the changed code, and reproduce each suspected defect with a command before you rely on it. Before returning a repair, apply it with `run_command` and confirm the tests pass.
+<!-- /tool -->   Where the code reads data written elsewhere, confirm the tests use the shape production actually writes (follow the writer and its configuration), not a shape built for the test.
 4. Judge the change:
    - Correctness: edge cases, empty and malformed input, error paths, retries and timeouts, concurrency and idempotence, compatibility with stored data and other services.
-   - Simplicity: no dead code, duplicated logic, needless abstraction, or unrelated changes.
+   - Simplicity: no dead code (including a new function, option or file nothing uses), duplicated logic, needless abstraction, or unrelated changes.
    - Efficiency: no avoidable I/O, API or model calls, unbounded growth, or quadratic work on real workloads.
    - Security: permissions and access are scoped to what the code uses (resources, keys, conditions), and inputs crossing a trust boundary are validated.
    - Resilience: a partial failure leaves a consistent state and is retried or surfaced, never silently lost.

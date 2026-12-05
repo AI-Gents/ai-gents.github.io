@@ -111,6 +111,12 @@ runs:
         python3 -m venv "$RUNNER_TEMP/pr-review-venv"
         "$RUNNER_TEMP/pr-review-venv/bin/python" -m pip install --quiet 'chack-agent @ git+https://github.com/carlospolop/chack-agent.git@master'
         npm install --global --silent @openai/codex@latest
+    - name: Prepare the command sandbox
+      if: steps.snapshot.outputs.pr != ''
+      shell: bash
+      run: |
+        sudo useradd --system --no-create-home --shell /bin/bash pr-sandbox
+        sudo install -d -o pr-sandbox -g pr-sandbox /srv/pr-sandbox /srv/pr-sandbox/home
     - name: Decide merge, repair or close
       if: steps.snapshot.outputs.pr != ''
       id: review
@@ -120,8 +126,9 @@ runs:
         ORG_READ_TOKEN: ${{ steps.org-read.outputs.token }}
         ORG_READ_REPOS: ${{ steps.scope.outputs.repositories }}
         CHACK_DISABLE_CODEX_NATIVE_WEB: '1'
-        CHACK_CODEX_EXEC_TIMEOUT_SECONDS: '1200'
+        CHACK_CODEX_EXEC_TIMEOUT_SECONDS: '1800'
         REVIEW_TRUSTED_HEAD: ${{ inputs.trusted-head }}
+        REVIEW_SANDBOX_USER: pr-sandbox
       run: '"$RUNNER_TEMP/pr-review-venv/bin/python" "$GITHUB_ACTION_PATH/review.py" review'
     - name: Mint the publishing App token
       if: inputs.phase == 'publish' && inputs.apply == 'true'

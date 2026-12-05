@@ -59,6 +59,8 @@ jobs:
           npm run build
           npx --no-install next export
       - name: Test the shared review action
+        env:
+          SANDBOX_LIVE_TEST: '1'  # this runner is disposable: prove the command sandbox on it
         run: |
           python3 -m venv "$RUNNER_TEMP/reviewer-test"
           "$RUNNER_TEMP/reviewer-test/bin/python" -m pip install pytest openai-agents
