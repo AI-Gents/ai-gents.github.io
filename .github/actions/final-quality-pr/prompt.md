@@ -11,6 +11,7 @@ Let into the main branch only changes that do what their title and description c
 One JSON object:
 - `title`, `description`, `commit_messages`: the author's claim. The description should say what problem the PR solves and how.
 - `changed_files` and `diff`: the change against the commit where the PR branched from main. Files in `diff_omitted_files` did not fit; read them with `file_diff`.
+- `main_changed_since_branch`: files main changed after the PR branched. If any of them defines, calls or is called by what the PR changes, read it at `main`: the PR must still be correct against main as it is now.
 - `checks` and `failed_check_logs`: the final state of every check on the PR head, with the end of each failed log.
 - `allowed_actions` and `not_allowed`: which decisions are possible, and why the others are not.
 - `conversation`, `inline_comments`, `reviews`: recent discussion, including earlier decisions of this reviewer on older revisions.
@@ -18,7 +19,7 @@ One JSON object:
 
 # Tools
 
-- `read_file(path, revision, first_line)`: up to 150 numbered lines of a file at `head` (the PR) or `base` (main where the PR branched).
+- `read_file(path, revision, first_line)`: up to 150 numbered lines of a file at `head` (the PR), `base` (main where the PR branched) or `main` (main now).
 - `search(text, path, revision)`: fixed-string search under a path.
 - `file_diff(path, first_line)`: up to 300 numbered lines of the PR's diff for one file.
 - `org_read_file(repository, path, first_line)`: up to 150 numbered lines of a file on the default branch of another repository of the same owner.

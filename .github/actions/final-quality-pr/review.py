@@ -22,6 +22,7 @@ CHECK_WAIT = 240
 STALE_CHECK_SECONDS = 3 * 3600
 MAX_DIFF = 110_000
 MAX_DESCRIPTION = 30_000
+MAX_MAIN_FILES = 100
 MAX_LOG = 5_000
 MAX_LOGS = 3
 MAX_REASON = 1_200
@@ -357,10 +358,12 @@ def snapshot(repo, number):
     head = pr["head"]["sha"]
     compare = gh("api", f"repos/{repo}/compare/{pr['base']['sha']}...{head}?per_page=1")
     merge_base = compare["merge_base_commit"]["sha"]
-    if not (SHA.fullmatch(head) and SHA.fullmatch(merge_base)):
+    main = pr["base"]["sha"]  # the default branch tip this review is fingerprinted against
+    if not all(SHA.fullmatch(revision) for revision in (head, merge_base, main)):
         raise ValueError("Invalid revision")
-    fetch_revisions(repo, head, merge_base)
+    fetch_revisions(repo, *dict.fromkeys((head, merge_base, main)))
     files = git("diff", "--no-color", "--find-renames", "--name-status", merge_base, head).splitlines()
+    main_changed = git("diff", "--name-only", merge_base, main).splitlines() if main != merge_base else []
     diff = git("diff", "--no-color", "--find-renames", "-U4", merge_base, head, timeout=120)
     omitted = []
     if len(diff) > MAX_DIFF:
@@ -387,6 +390,8 @@ def snapshot(repo, number):
         "allowed_actions": [action for action in ACTIONS if action not in blocked],
         "not_allowed": blocked,
         "changed_files": files,
+        "main_changed_since_branch": main_changed[:MAX_MAIN_FILES] + (
+            [f"[{len(main_changed) - MAX_MAIN_FILES} more]"] if len(main_changed) > MAX_MAIN_FILES else []),
         "diff": diff,
         "diff_omitted_files": omitted,
         "checks": sorted({f"{row['name']}: {row['state']}" for row in status["checks"]}),
@@ -401,7 +406,7 @@ def snapshot(repo, number):
                            if row["number"] != int(number)],
     }
     # Keep PR text intact as JSON data without giving it native prompt delimiters.
-    return {"head": head, "base": merge_base, "state": fingerprint(repo, pr, status), "blocked": blocked,
+    return {"head": head, "base": merge_base, "main": main, "state": fingerprint(repo, pr, status), "blocked": blocked,
             "evidence": compact(evidence).replace("<", "\\u003c")}
 
 
@@ -452,21 +457,21 @@ def page(lines, first_line, count, unit):
     return f"{b''.join(out).decode(errors='replace')}\n[{unit} {first_line}-{end} of {len(lines)}{more}]"
 
 
-def repository_tools(head, base):
-    """Bounded, read-only Git access to the reviewed head and its merge base."""
+def repository_tools(head, base, main=None):
+    """Bounded, read-only Git access to the reviewed head, its merge base and the current main tip."""
     from agents import function_tool
 
-    revisions = {"head": head, "base": base}
+    revisions = {"head": head, "base": base, "main": main or base}
 
     def limited(output):
         text = output[:MAX_SOURCE_BYTES].decode(errors="replace")
         return text + ("\n[byte limit reached]" if len(output) > MAX_SOURCE_BYTES else "")
 
     def read_file(path: str, revision: str = "head", first_line: int = 1) -> str:
-        """Read 150 numbered lines of a repository file at the PR head ("head") or at main where the PR branched ("base")."""
+        """Read up to 150 numbered lines of a file at the PR head ("head"), where the PR branched from main ("base"), or current main ("main")."""
         clean = safe_path(path)
         if clean is None or revision not in revisions or not 1 <= first_line <= 200_000:
-            return "Supply a relative path, revision head or base, and a positive line."
+            return "Supply a relative path, revision head, base or main, and a positive line."
         try:
             contents = git("show", f"{revisions[revision]}:{clean}", binary=True, timeout=20)
         except (subprocess.SubprocessError, OSError):
@@ -476,10 +481,10 @@ def repository_tools(head, base):
         return page(contents.splitlines(keepends=True), first_line, 150, "lines")
 
     def search(text: str, path: str = ".", revision: str = "head") -> str:
-        """Find a fixed string in files under a path at the PR head or base; returns up to 5 matching lines per file."""
+        """Find a fixed string in files under a path at the PR head, base or main; returns up to 5 matching lines per file."""
         clean = safe_path(path)
         if clean is None or revision not in revisions or not 0 < len(text) <= 200:
-            return "Supply 1-200 characters of text, a relative path, and revision head or base."
+            return "Supply 1-200 characters of text, a relative path, and revision head, base or main."
         args = ["git", "grep", "-I", "-n", "-F", "-m", "5", "-e", text, revisions[revision], "--", f":(literal){clean}"]
         with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
             output = process.stdout.read(MAX_SOURCE_BYTES + 1)
@@ -600,7 +605,7 @@ def decide(saved, model=run_model):
     text = f"{CACHE_BREAKPOINT}\nReview this pull request.\n{saved['evidence']}"
     tools = []
     if model is run_model:
-        tools = repository_tools(saved["head"], saved["base"])
+        tools = repository_tools(saved["head"], saved["base"], saved.get("main"))
         org_token = os.environ.pop("ORG_READ_TOKEN", "")
         if not org_token:
             raise RuntimeError("No read token for the owner's other repositories; refusing to decide without them.")
