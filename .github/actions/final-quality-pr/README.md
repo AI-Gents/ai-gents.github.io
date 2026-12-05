@@ -1,29 +1,29 @@
 # Final quality PR
 
-[The shared action](action.yml) reviews one pull request using [the quality prompt](prompt.md), a complete text diff, GitHub review and check evidence, and bounded, read-only file and search tools on the reviewed base.
-The review phase gets the Codex credential and a read-only GitHub token in separate steps.
-The publish phase applies a decision after re-reading the PR and checking the reviewed head, base and review state.
+[The shared action](action.yml) decides every ready pull request against the default branch: **merge**, **repair** (the reviewer commits a fix, then reviews again), or **close**. There is no other outcome. Code: [review.py](review.py) (evidence, decision, publication, sweep), [repair.py](repair.py) (repair commits), [prompt.md](prompt.md) (system prompt).
 
-Call the action from separate review and publication jobs on a trusted checkout.
-Pass `CODEX_ACCESS_TOKEN` to review.
-Pass a repository-scoped `PR_REVIEW_GITHUB_TOKEN` with Contents and Pull requests write to repair, merge or close PRs.
-App-authored commits and merges trigger the configured GitHub workflows.
-Specify the repository validation check by setting `validation-check`.
+## Phases
 
-Treat merge-policy changes, drafts and non-default targets as maintainer decisions.
-The reviewer chooses merge, repair and merge, or close. It can propose one bounded repair for a same-repository PR. If evidence collection cannot review the current revision, the run reports the reason in its summary without publishing a decision.
-Manual runs default to summary-only.
-The public caller resolves a completed validation run to its exact open PR head using GitHub metadata without reading any workflow artifact.
+| Phase | Launched by | Does |
+|---|---|---|
+| `review` | the caller's `pull_request_target`, `workflow_run` (CI finished) or `workflow_dispatch` | Exits if a `workflow_run` is for an older head than the PR's (the new head's CI starts its own review). Waits up to `CHECK_WAIT` for the PR's checks (its own workflow excluded by file path, never by display name) and exits cleanly if they are still running or, outside `workflow_dispatch`, if none has started yet; reruns failed Actions jobs once (`run_attempt == 1`) and exits (a rerun GitHub refuses, such as for a run over 30 days old, is judged as the failure it is); otherwise fetches the head, the merge base and the current main tip and builds bounded evidence (diff, files main changed since the branch point, a log tail for every failed check sharing `MAX_LOG_TOTAL` and ending before the runner's post-job cleanup, or the reason the log could not be read, discussion, other open PRs, `allowed_actions`/`not_allowed`). The model reviews with read-only tools on all three revisions and read-only tools for the owner's other repositories the PR author can read, but only for a trusted PR. A metadata-only App token lists those repositories (`collaborators/{author}/permission` per installed repository) in the `scope` step, which loads no third-party code and revokes that token; the model's token is then minted for exactly that list, and file paths are URL-encoded so they cannot pick another ref (author with write access, or a maintainer started the review): an outside author's PR never gets that token, so it cannot steer the model into quoting private repositories in a public close reason. For a trusted PR, if the token cannot be minted the review fails instead of deciding without them; the token leaves the environment before any installed third-party code loads. Checks are read in pages of 100, so any number of checks is judged. Its decision is rejected and redecided once if it is outside `allowed_actions` or a repair does not apply. Merge trust and the discussion are read once and feed the evidence, the allowed actions and the fingerprint. Output: `{head, state, decision}`; `state` fingerprints what was judged besides the head (title, description, draft, base, main tip, mergeability, the newest conversation and inline comments by id and edit time, every check by its run id or status time, reviews (each reviewer's standing approval or change request plus their newest comment, up to 100 reviewers; more fails the review), merge trust). |
+| `publish` | the caller's second job | Mints a repository-scoped App token (Actions, Contents, Pull requests and Workflows write only; Actions dispatches requeues as the App); acts only if the PR is still open, ready, targeting the default branch, and at the reviewed head; if `state` changed (main moved, checks, reviews or description changed) it starts a fresh review instead. Merge: squash pinned to that head, reason in the commit message, no comment; a refused merge (405/409) also starts a fresh review. After 3 consecutive requeues it stops and the sweep picks the PR up. Repair: one `createCommitOnBranch` commit on the reviewed head (headline `Final quality review repair for PR #N`, body = reason), which retriggers CI and the review. Close: re-checks the head, posts the reason once (a retry does not repeat it), then closes; a failed close deletes the comment, and a close that recorded a newer head (a push raced it) reopens the PR and deletes the comment, leaving the new head to its own review. |
+| `sweep` | hourly [`final-quality-sweep.yml`](../../workflows/final-quality-sweep.yml) in this repository (local copy of the action) | Mints an installation-wide token downscoped to Actions write and Pull requests read, and, reading every page of open PRs and runs, dispatches a review for open, non-draft PRs against the default branch idle more than `SWEEP_IDLE_SECONDS` with no review queued or running, so no PR is left undecided. A repository without `pr-review.yml` (404) is skipped; any other API failure on a repository fails the run after the remaining repositories are swept, so it is visible and retried. A requested, queued or running review whose current attempt is older than `STALE_RUN_SECONDS` is cancelled and replaced. |
 
-## GitHub App credential
+## Rules enforced in code
 
-Register a private GitHub App with Contents and Pull requests write access, default Metadata read access, and webhooks disabled.
-Install it on the selected repositories.
-Keep the private key on the trusted rotation host.
-Use [the rotator](rotate-token.py) with an owner-only JSON file containing `owner`, `client_id`, `installation_id`, `key` (PEM path relative to the configuration file), and `repositories` (repository names).
-Run it every ten minutes to publish short-lived per-repository `PR_REVIEW_GITHUB_TOKEN` values.
-Its check mode verifies the installation and mints a scoped token without writing secrets.
+- `merge` is not allowed with failed checks (a check pending longer than `STALE_CHECK_SECONDS` since its current attempt started or its suite last changed counts as failed `STALE`, so a stuck check ends in a decision instead of deferring forever), a conflicting branch or mergeability GitHub has not computed, no check on the head, or an author whose repository permission (`collaborators/{login}/permission`) is below write, unless a person with write access dispatched the review (a fresh review this reviewer starts for the same head keeps that authorization through `trusted_head`, which is believed only when the dispatching actor is this reviewer's own App; a new head needs a new dispatch).
+- `repair` is not allowed for forks, untrusted PRs (the same write-access rule as `merge`), conflicting branches, or a head that is already a repair. Repairs never edit `.github/`, `AGENTS.md` or `CODEOWNERS`.
+- Drafts and PRs not targeting the default branch are skipped.
+- Manual dispatches preview only unless `apply` is set.
+- Dispatches are not restricted to the default branch. Dispatching needs write access, and write access can already push a branch workflow that reads the same repository and organization secrets, so a ref check would add no protection. It would also stop maintainers from previewing a reviewer change from its branch.
 
-A repair may update regular text files already in a PR's diff and add regression tests under `tests/`.
-The publisher commits against the expected head in one atomic GitHub mutation.
-Validation and review run again on the repaired head.
+## Caller setup
+
+Each repository's `.github/workflows/pr-review.yml` (workflow name `Final quality PR`) triggers on `pull_request_target` (reopened, ready_for_review, edited; new commits are reviewed when their CI completes, never on the push, so a slower CI workflow is always registered first), on `workflow_run` of its CI workflows (same-repository heads only: fork runs carry no PR number for the per-PR concurrency group), and on `workflow_dispatch` (`pr`, `apply`, `attempt`, `trusted_head`), with job permissions `actions: write` (flaky reruns, requeues) plus read on contents, pull requests, checks and statuses. It passes `secrets.CODEX_ACCESS_TOKEN`, `vars.FINAL_QUALITY_PR_CLIENT_ID` and `secrets.FINAL_QUALITY_PR_APP_KEY` (set per repository: on the GitHub Free plan, organization secrets and variables do not reach private repositories).
+
+The GitHub App needs Contents, Pull requests, Workflows (to merge PRs that change workflows) and Actions (sweep dispatch) write, Metadata read, webhooks disabled, installed on the reviewed repositories.
+
+## Tests
+
+`python -m pytest -q tests` with `pytest` and `openai-agents` installed.

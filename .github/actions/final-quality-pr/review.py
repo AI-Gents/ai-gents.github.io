@@ -1,4 +1,11 @@
-"""Gather PR evidence, ask for a decision, then verify and publish it."""
+"""Final quality review of one pull request: gather evidence, decide, publish.
+
+Every PR the reviewer evaluates ends merged, repaired (then reviewed again) or closed.
+A run that cannot evaluate yet (checks still running, flaky check rerun, draft) exits
+cleanly; the next check completion, push or hourly sweep starts the review again.
+"""
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -6,17 +13,32 @@ import re
 import subprocess
 import sys
 import time
+from urllib.parse import quote
 
-from repair import collect_edits, commit_repair, repair_marker
+from repair import apply_edits, collect_edits, commit_repair, protected_path, repair_marker
 
 REVIEW_MODEL = "gpt-5.6-sol"
-MAX_FILES = 60
-MAX_EVIDENCE = 100_000
-MAX_REASON = 1_000
+
+
+def own_workflow():
+    """This reviewer's workflow file name, from the running workflow's path (never its display name)."""
+    return os.environ.get("GITHUB_WORKFLOW_REF", "").split("@")[0].rsplit("/", 1)[-1] or "pr-review.yml"
+
+CHECK_WAIT = 240
+STALE_CHECK_SECONDS = 3 * 3600
+MAX_DIFF = 110_000
+MAX_DESCRIPTION = 30_000
+MAX_MAIN_FILES = 100
+MAX_LOG = 5_000
+MAX_LOG_TOTAL = 15_000  # shared equally by every failed check's tail
+MAX_REASON = 1_200
 MAX_SOURCE_BYTES = 16_000
+DECISION_ATTEMPTS = 2
 CACHE_BREAKPOINT = "<!-- CHACK_PROMPT_CACHE_BREAKPOINT -->"
-WAIT_FOR_CHECKS = 480
 ACTIONS = ("merge", "repair", "close")
+PASSING = {"SUCCESS", "NEUTRAL", "SKIPPED"}
+WRITERS = {"admin", "maintain", "write"}
+SHA = re.compile(r"[0-9a-f]{40}")
 SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -33,16 +55,35 @@ SCHEMA = {
 }
 
 
-def gh(*args, token=None, payload=None):
+class GitHubError(RuntimeError):
+    def __init__(self, message, output=""):
+        # Carry GitHub's answer in the message so a failed run's traceback shows the cause.
+        super().__init__(f"{message}: {output.strip()[-500:]}" if output.strip() else message)
+        self.output = output
+
+
+def gh(*args, token=None, payload=None, attempts=4):
+    """Run `gh` and parse JSON, retrying transient GitHub failures."""
     env = dict(os.environ)
     env.pop("PR_REVIEW_GITHUB_TOKEN", None)
     if token:
         env["GH_TOKEN"] = token
-    if payload is None:
-        return json.loads(subprocess.check_output(["gh", *args], env=env, timeout=60))
-    result = subprocess.run(["gh", *args, "--input", "-"], input=compact(payload),
-                            text=True, stdout=subprocess.PIPE, env=env, check=True, timeout=60)
-    return json.loads(result.stdout)
+    command = ["gh", *args] + (["--input", "-"] if payload is not None else [])
+    for attempt in range(attempts):
+        result = subprocess.run(command, input=None if payload is None else compact(payload),
+                                text=True, capture_output=True, env=env, timeout=90)
+        if result.returncode == 0:
+            return json.loads(result.stdout) if result.stdout.strip() else {}
+        output = (result.stdout + result.stderr)[-2000:]
+        transient = re.search(r"HTTP 5\d\d|HTTP 429|rate limit|timed? ?out|connection reset|EOF", output, re.I)
+        if not transient or attempt == attempts - 1:
+            raise GitHubError(f"gh {args[0]} {args[1] if len(args) > 1 else ''} failed", output)
+        time.sleep(15 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
+def compact(data):
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
 def endpoint(repo, number):
@@ -50,224 +91,602 @@ def endpoint(repo, number):
 
 
 PR_STATE_QUERY = """
-query($owner: String!, $repo: String!, $number: Int!) {
+query($owner: String!, $repo: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
       headRefOid
-      mergeStateStatus
-      reviewDecision
-      latestReviews(first: 100) {
-        nodes { id state submittedAt body }
-        pageInfo { hasNextPage }
-      }
-      statusCheckRollup {
-        contexts(first: 100) {
-          nodes {
-            ... on CheckRun { name status conclusion detailsUrl }
-            ... on StatusContext { context state }
-          }
-          pageInfo { hasNextPage }
+      mergeable
+      latestOpinionatedReviews(first: 100) { pageInfo { hasNextPage } nodes { state body } }
+      latestReviews(first: 100) { pageInfo { hasNextPage } nodes { state body } }
+      commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          __typename
+          ... on CheckRun { databaseId name status conclusion startedAt
+                            checkSuite { updatedAt app { slug } workflowRun { workflow { resourcePath } } } }
+          ... on StatusContext { context state createdAt }
         }
-      }
+      } } } } }
     }
   }
 }
 """
 
 
+def state_pages(owner, name, number):
+    """The PR state and every check context of its head, read 100 at a time.
+
+    A head that moves between pages is reported as headRefOid None, so the caller reads again."""
+    first, contexts, after = None, [], []
+    while True:
+        data = gh("api", "graphql", "-f", f"query={PR_STATE_QUERY}", "-f", f"owner={owner}",
+                  "-f", f"repo={name}", "-F", f"number={number}", *after)["data"]["repository"]["pullRequest"]
+        first = first or data
+        if data["headRefOid"] != first["headRefOid"]:
+            return dict(first, headRefOid=None), []
+        commits = data["commits"]["nodes"]
+        rollup = commits[0]["commit"]["statusCheckRollup"] if commits else None
+        if not rollup:
+            return first, contexts
+        contexts += rollup["contexts"]["nodes"]
+        page = rollup["contexts"]["pageInfo"]
+        if not page["hasNextPage"]:
+            return first, contexts
+        after = ["-f", f"after={page['endCursor']}"]
+
+
+def iso_age(stamp):
+    from datetime import datetime, timezone
+    return (datetime.now(timezone.utc) - datetime.fromisoformat(stamp.replace("Z", "+00:00"))).total_seconds()
+
+
+def check_row(node):
+    """One check; a check still pending after STALE_CHECK_SECONDS counts as finished with state STALE."""
+    if node["__typename"] == "StatusContext":
+        state = node["state"]
+        row = {"name": node["context"], "done": state not in {"PENDING", "EXPECTED"},
+               "state": "SUCCESS" if state == "SUCCESS" else state, "since": node.get("createdAt")}
+    else:
+        suite = node.get("checkSuite") or {}
+        done = node["status"] == "COMPLETED"
+        row = {"name": node["name"], "done": done, "id": node["databaseId"],
+               "state": (node["conclusion"] or "FAILURE") if done else node["status"],
+               "job": node["databaseId"] if (suite.get("app") or {}).get("slug") == "github-actions" else None,
+               # The workflow's path identifies it; any workflow can reuse a display name.
+               "workflow": ((suite.get("workflowRun") or {}).get("workflow") or {}).get("resourcePath"),
+               # A rerun keeps its old suite; the suite's last update or this attempt's start dates it.
+               "since": max(filter(None, (node.get("startedAt"), suite.get("updatedAt"))), default=None)}
+    if not row["done"] and row["since"] and iso_age(row["since"]) > STALE_CHECK_SECONDS:
+        row.update(done=True, state="STALE", job=None)  # never rerun or read logs of a stuck job
+    # ``id`` and ``since`` identify this run of the check, so a same-result replacement is new evidence.
+    return row
+
+
 def pr_state(repo, number):
-    pr = gh("api", endpoint(repo, number))
-    if pr["state"] != "open":
-        return pr, {"latestReviews": [], "reviewDecision": "", "mergeStateStatus": "", "statusCheckRollup": []}
+    """Return the REST PR and its live check/mergeability state, excluding this reviewer's own jobs."""
     owner, name = repo.split("/")
-    # The default gh field selection includes Actions run metadata. Fetch the
-    # check fields directly so the repository token only needs check access.
-    result = gh("api", "graphql", "-f", f"query={PR_STATE_QUERY}", "-f", f"owner={owner}",
-                "-f", f"repo={name}", "-F", f"number={number}")
-    fields = result["data"]["repository"]["pullRequest"]
-    if fields["headRefOid"] != pr["head"]["sha"]:
-        raise RuntimeError("The pull request head changed while reading GitHub status")
-    reviews = fields["latestReviews"]
-    rollup = fields["statusCheckRollup"]
-    checks = rollup["contexts"] if rollup else {"nodes": [], "pageInfo": {"hasNextPage": False}}
-    if reviews["pageInfo"]["hasNextPage"] or checks["pageInfo"]["hasNextPage"]:
-        raise RuntimeError("The reviewer could not read all review and check states")
-    external_checks = [row for row in checks["nodes"] if not own_reviewer_check(repo, row)]
-    return pr, {"latestReviews": reviews["nodes"], "reviewDecision": fields["reviewDecision"] or "",
-                "mergeStateStatus": fields["mergeStateStatus"], "statusCheckRollup": external_checks,
-                "reviewerChecks": len(external_checks) != len(checks["nodes"])}
+    for _ in range(3):
+        pr = gh("api", endpoint(repo, number))
+        status = {"checks": [], "mergeable": "UNKNOWN", "reviews": []}
+        if pr["state"] != "open":
+            return pr, status
+        data, contexts = state_pages(owner, name, number)
+        if data["headRefOid"] == pr["head"]["sha"]:
+            break
+        time.sleep(5)
+    else:
+        raise RuntimeError("The PR head kept changing while its state was read.")
+    rows = [check_row(node) for node in contexts]
+    reviewer = f"/{repo}/actions/workflows/{own_workflow()}"
+    status["checks"] = [row for row in rows if row.get("workflow") != reviewer]
+    status["mergeable"] = data["mergeable"]
+    if any(data[key]["pageInfo"]["hasNextPage"] for key in ("latestOpinionatedReviews", "latestReviews")):
+        # An unread change request could be merged over; refuse rather than judge a partial list.
+        raise RuntimeError("The PR has more than 100 reviewers' latest reviews; review it by hand.")
+    # Each reviewer's standing approval or change request (a later comment does not withdraw it), then
+    # their newer comment-only reviews.
+    status["reviews"] = [{"state": row["state"], "body": (row["body"] or "")[:800]}
+                         for row in data["latestOpinionatedReviews"]["nodes"]
+                         + [row for row in data["latestReviews"]["nodes"] if row["state"] == "COMMENTED"]]
+    return pr, status
 
 
-def own_reviewer_check(repo, row):
-    if not os.environ.get("GITHUB_WORKFLOW_REF", "").startswith(f"{repo}/.github/workflows/pr-review.yml@"):
+def pending_checks(status):
+    return sorted({row["name"] for row in status["checks"] if not row["done"]})
+
+
+def failed_checks(status):
+    return [row for row in status["checks"] if row["done"] and row["state"] not in PASSING]
+
+
+def summary(message):
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as file:
+        # Keep reviewer output as literal text in the run summary.
+        file.write("\n    " + message.replace("\n", "\n    ") + "\n")
+    print(message, flush=True)
+
+
+def action_output(key, value):
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
+        file.write(f"{key}={value}\n")
+
+
+# ---------------------------------------------------------------- evidence
+
+
+def git(*args, binary=False, timeout=60):
+    output = subprocess.check_output(["git", *args], stderr=subprocess.DEVNULL, timeout=timeout)
+    return output if binary else output.decode("utf-8", errors="replace")
+
+
+def fetch_revisions(repo, *revisions):
+    """Fetch exact commits without persisting credentials or running PR code."""
+    token = os.environ["GH_TOKEN"]
+    header = "AUTHORIZATION: basic " + base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    subprocess.run(["git", "-c", f"http.https://github.com/.extraheader={header}", "fetch", "--quiet",
+                    "--no-tags", "--depth=1", f"https://github.com/{repo}.git", *revisions],
+                   check=True, timeout=600, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def rerun_flaky(repo, status):
+    """Rerun failed Actions jobs once per workflow run; returns the rerun workflow names."""
+    rerun = []
+    for row in failed_checks(status):
+        if not row.get("job"):
+            continue
+        try:
+            job = gh("api", f"repos/{repo}/actions/jobs/{row['job']}")
+        except GitHubError as exc:
+            if re.search(r"HTTP (404|410)", exc.output):  # expired or deleted: judge the failure as it stands
+                continue
+            raise
+        if job.get("run_attempt", 1) > 1 or job["run_id"] in rerun:
+            continue
+        try:
+            gh("api", "--method", "POST", f"repos/{repo}/actions/runs/{job['run_id']}/rerun-failed-jobs")
+        except GitHubError as exc:
+            # GitHub refuses reruns of old or non-rerunnable runs; judge that failure as it stands.
+            if re.search(r"HTTP (403|409|422)", exc.output) and "Resource not accessible" not in exc.output:
+                continue
+            raise
+        rerun.append(job["run_id"])
+    return rerun
+
+
+def failure_logs(repo, status):
+    """The end of every failed check's log; the tails share MAX_LOG_TOTAL."""
+    logs, failed = [], failed_checks(status)
+    tail = min(MAX_LOG, MAX_LOG_TOTAL // max(1, len(failed)))
+    for row in failed:
+        text, problem = "", "the check is not a GitHub Actions job"
+        if row.get("job"):
+            try:
+                # Logs carry colour codes; newer gh refuses to print them unless allowed, older gh lacks the flag.
+                command = ["gh", "api", "--allow-escape-sequences", f"repos/{repo}/actions/jobs/{row['job']}/logs"]
+                result = subprocess.run(command, capture_output=True, timeout=90)
+                if result.returncode != 0 and b"unknown flag" in result.stderr:
+                    result = subprocess.run(command[:2] + command[3:], capture_output=True, timeout=90)
+                text = result.stdout.decode("utf-8", errors="replace") if result.returncode == 0 else ""
+                problem = result.stderr.decode("utf-8", errors="replace").strip()[-300:] or "empty log"
+            except subprocess.SubprocessError as exc:
+                problem = type(exc).__name__
+        # Drop runner timestamps and colour codes so the tail holds the failure itself.
+        # The runner's post-job cleanup follows the failure; the tail must end before it.
+        text = text.split("Post job cleanup.", 1)[0]
+        lines = [re.sub(r"\x1b\[[0-9;]*m", "", re.sub(r"^\S+Z ", "", line)) for line in text.splitlines()]
+        lines = [line for line in lines if line.strip() and not line.startswith("##[group]")]
+        body = "\n".join(lines)[-tail:] if tail else ""  # [-0:] would be the whole log
+        if not body:
+            # Say why, so a missing log is never mistaken for a missing failure.
+            body = f"No log available ({problem})."
+            print(f"{row['name']}: {body}", flush=True)
+            body = body[:tail]  # the reason shares the same budget as a log
+        logs.append({"check": row["name"], "log_tail": body})
+    return logs
+
+
+def can_write(repo, login):
+    """Whether a person (never a bot) has write access to the repository."""
+    if not login or login.endswith("[bot]"):
         return False
-    run = os.environ.get("GITHUB_RUN_ID", "")
-    if not run.isdigit():
+    try:
+        return gh("api", f"repos/{repo}/collaborators/{login}/permission")["permission"] in WRITERS
+    except GitHubError as exc:
+        if "HTTP 404" in exc.output:  # not a collaborator
+            return False
+        raise
+
+
+def dispatch_trusted(repo, head):
+    """A person with write access started this review, or a re-review of the same head they authorized."""
+    if os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
         return False
-    base = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
-    url = row.get("detailsUrl") or ""
-    prefix = f"{base}/{repo}/actions/runs/{run}"
-    return url == prefix or url.startswith(prefix + "/")
+    actor, app = os.environ.get("GITHUB_ACTOR", ""), os.environ.get("REVIEWER_APP", "")
+    # The carried head is honoured only from this reviewer's own App, which sets it only after verifying a
+    # maintainer's dispatch; any other bot or App with Actions write could otherwise forge it. A new head never
+    # matches it and needs a new human dispatch.
+    if app and actor == f"{app}[bot]" and os.environ.get("REVIEW_TRUSTED_HEAD") == head:
+        return True
+    return can_write(repo, actor)
 
 
-def stamp(pr, status):
-    return {
-        "head": pr["head"]["sha"],
-        "base": pr["base"]["sha"],
-        "target": pr["base"]["ref"],
-        "draft": pr["draft"],
-        "reviews": [[row.get(key) for key in ("id", "state", "submittedAt")]
-                    for row in status["latestReviews"]],
-        "decision": status["reviewDecision"],
-    }
+def merge_trusted(repo, pr):
+    """The author has write access, or a person with write access started this review."""
+    return dispatch_trusted(repo, pr["head"]["sha"]) or can_write(repo, (pr.get("user") or {}).get("login", ""))
 
 
-def compact(data):
-    return json.dumps(data, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+def discussion(repo, pr):
+    """The newest conversation and inline review comments, as the review shows them."""
+    number = pr["number"]
+    return (newest(f"repos/{repo}/issues/{number}/comments", pr.get("comments", 0)),
+            newest(f"repos/{repo}/pulls/{number}/comments", pr.get("review_comments", 0)))
 
 
-def focused_pr(pr):
-    return {"title": pr["title"][:300], "description": (pr["body"] or "")[:6000], "draft": pr["draft"]}
+def judged_context(repo, pr):
+    """Merge trust and discussion, read once so evidence, allowed actions and fingerprint agree."""
+    comments, inline = discussion(repo, pr)
+    return {"trusted": merge_trusted(repo, pr), "comments": comments, "inline": inline}
 
 
-def full_patch(item):
-    # Compare GitHub's file-level counts with the actual diff to detect a partial
-    # patch. A rename with no edits still has enough evidence in the file metadata.
-    patch = item.get("patch", "")
-    return (
-        sum(line.startswith("+") for line in patch.splitlines()) == item["additions"]
-        and sum(line.startswith("-") for line in patch.splitlines()) == item["deletions"]
-        and (bool(patch) or (item["status"] == "renamed" and item["changes"] == 0))
-    )
+def fingerprint(repo, pr, status, context=None):
+    """Everything a decision was judged on that can change without a new head commit."""
+    context = context or judged_context(repo, pr)
+    comments, inline = context["comments"], context["inline"]
+    return hashlib.sha256(compact({"trusted": context["trusted"],
+        "title": pr["title"], "body": pr["body"] or "", "draft": pr["draft"], "base": pr["base"]["ref"],
+        "main": pr["base"]["sha"], "mergeable": status["mergeable"],
+        "discussion": [[row.get("id"), row.get("updated_at")] for row in comments + inline],
+        # Each check's run identity and attempt time, so a rerun that ends the same way is new evidence.
+        "checks": sorted(f"{row['name']}: {row['state']} {row.get('id')} {row.get('since')}"
+                         for row in status["checks"]),
+        "reviews": status["reviews"]}).encode()).hexdigest()[:16]
 
 
-def protected_path(path):
-    return path.startswith(".github/") or path in {"AGENTS.md", "CODEOWNERS", "docs/CODEOWNERS"}
+def decision_rules(pr, status, repo, number, head_commit_message, trusted=None):
+    """Which actions the evidence permits, with the reason for each exclusion."""
+    blocked = {}
+    failures = [row["name"] for row in failed_checks(status)]
+    if failures:
+        blocked["merge"] = "failed checks: " + ", ".join(sorted(set(failures)))
+    elif status["mergeable"] == "CONFLICTING":
+        blocked["merge"] = "the branch conflicts with main"
+    elif status["mergeable"] != "MERGEABLE":
+        blocked["merge"] = "GitHub has not computed whether the branch merges cleanly"
+    elif not status["checks"]:
+        blocked["merge"] = "no check ran on this head; a new commit (a repair) runs them"
+    if trusted is None:
+        trusted = merge_trusted(repo, pr)
+    if "merge" not in blocked and not trusted:
+        blocked["merge"] = ("the author has no write access; a maintainer can start a review "
+                            "from the Actions tab to allow merging")
+    head_repo = pr["head"]["repo"]
+    if not head_repo or head_repo["full_name"] != repo:
+        blocked["repair"] = "the branch lives in a fork"
+    elif not trusted:
+        # A repair is an App-authored commit; an untrusted author must not steer one.
+        blocked["repair"] = ("the author has no write access; a maintainer can start a review "
+                             "from the Actions tab to allow repairing")
+    elif head_commit_message.splitlines()[:1] == [repair_marker(number)]:
+        blocked["repair"] = "the head commit is already a repair by this reviewer"
+    elif status["mergeable"] == "CONFLICTING":
+        blocked["repair"] = "the branch conflicts with main; the author must rebase"
+    return blocked
+
+
+def newest(path, total, count=10):
+    """The newest `count` items of an oldest-first, 100-per-page GitHub listing of `total` items."""
+    last = max(1, -(-total // 100))
+    rows = gh("api", f"{path}?per_page=100&page={last}")
+    if len(rows) < count and last > 1:
+        rows = gh("api", f"{path}?per_page=100&page={last - 1}") + rows
+    return rows[-count:]
+
+
+def shown_reviews(reviews):
+    """Every outstanding change request, then the newest other reviews up to ten in all."""
+    blocking = [row for row in reviews if row["state"] == "CHANGES_REQUESTED"]
+    others = [row for row in reviews if row["state"] != "CHANGES_REQUESTED"]
+    room = 10 - len(blocking)
+    return blocking + (others[-room:] if room > 0 else [])
+
+
+def bounded_description(body):
+    if len(body) <= MAX_DESCRIPTION:
+        return body
+    return body[:MAX_DESCRIPTION] + f"\n[Description truncated: {len(body)} characters, first {MAX_DESCRIPTION} shown.]"
+
+
+def event_head():
+    """The commit a CI completion (workflow_run) is about; None for other triggers."""
+    if os.environ.get("GITHUB_EVENT_NAME") != "workflow_run":
+        return None
+    return (json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text()).get("workflow_run") or {}).get("head_sha")
 
 
 def snapshot(repo, number):
-    pr, status = pr_state(repo, number)
-    head_repo = pr["head"]["repo"]
-    deadline = time.monotonic() + WAIT_FOR_CHECKS
-    while (pr["state"] == "open" and not pr["draft"] and head_repo
-           and head_repo["full_name"] == repo and validation_pending(status)
-           and time.monotonic() < deadline):
-        time.sleep(20)
+    deadline = time.monotonic() + CHECK_WAIT
+    while True:
         pr, status = pr_state(repo, number)
-        head_repo = pr["head"]["repo"]
-    result = {"stamp": stamp(pr, status), "updated": pr["updated_at"], "protected": False}
-    if pr["state"] != "open":
-        return result | {"reason": "GitHub already shows this PR as closed."}
-    if not 0 < pr["changed_files"] <= MAX_FILES:
-        return result | {"reason": "The PR diff is empty or outside the file review budget."}
-    api = endpoint(repo, number)
-    files = gh("api", f"{api}/files?per_page={MAX_FILES}")
-    if len(files) != pr["changed_files"] or not all(full_patch(item) for item in files):
-        return result | {"reason": "GitHub did not supply a complete text patch for every changed file."}
+        if pr["state"] != "open":
+            return {"reason": "The PR is already closed."}
+        if pr["draft"]:
+            return {"reason": "The PR is a draft; it is reviewed when marked ready."}
+        if pr["base"]["ref"] != pr["base"]["repo"]["default_branch"]:
+            return {"reason": "The PR does not target the default branch."}
+        if event_head() not in (None, pr["head"]["sha"]):
+            return {"reason": "This CI run is for an older head; the new head's own CI starts its review."}
+        waiting = (pending_checks(status) or (["mergeability"] if status["mergeable"] == "UNKNOWN" else [])
+                   or ([] if status["checks"] else ["the first check"]))
+        if not waiting or time.monotonic() >= deadline:
+            break
+        time.sleep(20)
+    if pending_checks(status):
+        return {"reason": "Waiting for checks: " + ", ".join(pending_checks(status))
+                + ". The review starts again when they complete."}
+    # A fresh push can reach the reviewer before CI registers; only a dispatched review
+    # (hourly sweep or maintainer) judges a head on which no check ever started.
+    if not status["checks"] and os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
+        return {"reason": "No check has started on this head yet. The review starts again when checks "
+                          "complete or at the hourly sweep."}
+    rerun = rerun_flaky(repo, status)
+    if rerun:
+        return {"reason": f"Rerunning {len(rerun)} failed workflow run(s) once to rule out flakiness; "
+                          "the review starts again when they complete."}
 
-    result["protected"] = any(protected_path(item[key]) for item in files
-                              for key in ("filename", "previous_filename") if key in item)
-    comments = gh("api", f"repos/{repo}/issues/{number}/comments?per_page=12&direction=desc")
-    inline = gh("api", f"{api}/comments?per_page=12&direction=desc")
-    commits = gh("api", f"{api}/commits?per_page=12")
-    related = gh("api", f"repos/{repo}/pulls?state=open&per_page=15")
-    current, current_status = pr_state(repo, number)
-    if current["state"] != "open" or current["updated_at"] != pr["updated_at"] or stamp(current, current_status) != result["stamp"]:
-        return result | {"reason": "The PR changed while its evidence was being collected."}
-    repair_available = bool(head_repo and head_repo["full_name"] == repo and not pr["draft"] and not result["protected"])
-    if repair_available:
-        head_commit = gh("api", f"repos/{repo}/git/commits/{pr['head']['sha']}")
-        repair_available = head_commit["message"].splitlines()[:1] != [repair_marker(number)]
+    head = pr["head"]["sha"]
+    compare = gh("api", f"repos/{repo}/compare/{pr['base']['sha']}...{head}?per_page=1")
+    merge_base = compare["merge_base_commit"]["sha"]
+    main = pr["base"]["sha"]  # the default branch tip this review is fingerprinted against
+    if not all(SHA.fullmatch(revision) for revision in (head, merge_base, main)):
+        raise ValueError("Invalid revision")
+    fetch_revisions(repo, *dict.fromkeys((head, merge_base, main)))
+    files = git("diff", "--no-color", "--find-renames", "--name-status", merge_base, head).splitlines()
+    main_changed = git("diff", "--name-only", merge_base, main).splitlines() if main != merge_base else []
+    diff = git("diff", "--no-color", "--find-renames", "-U4", merge_base, head, timeout=120)
+    omitted = []
+    if len(diff) > MAX_DIFF:
+        kept, size = [], 0
+        for chunk in re.split(r"(?m)^(?=diff --git )", diff):
+            if size + len(chunk) <= MAX_DIFF:
+                kept.append(chunk)
+                size += len(chunk)
+            else:
+                match = re.match(r"diff --git a/(\S+)", chunk)
+                omitted.append(match.group(1) if match else chunk[:80])
+        diff = "".join(kept)
+
+    api = endpoint(repo, number)
+    context = judged_context(repo, pr)
+    comments, inline = context["comments"], context["inline"]
+    commits = gh("api", f"{api}/commits?per_page=100")
+    related = gh("api", f"repos/{repo}/pulls?state=open&per_page=30")
+    blocked = decision_rules(pr, status, repo, number, git("log", "-1", "--format=%B", head), context["trusted"])
     evidence = {
-        "repair_available": repair_available,
         "pr": f"https://github.com/{repo}/pull/{number}",
-        "proposal": focused_pr(pr),
-        "files": [{key: item[key] for key in ("filename", "previous_filename", "status", "patch") if key in item}
-                  for item in files],
-        "recent_conversation_sample": [(item["body"] or "")[:1000] for item in comments],
-        "inline_review_sample": [{"path": row["path"], "line": row.get("line"), "body": (row["body"] or "")[:1000]}
-                                 for row in inline],
-        "review_summaries": [{"state": row["state"], "body": (row.get("body") or "")[:1000]}
-                             for row in status["latestReviews"][:12]],
-        "commit_message_sample": [row["commit"]["message"][:400] for row in commits],
-        "open_pr_sample": [{"number": row["number"], "title": row["title"][:300]}
-                           for row in related if row["number"] != int(number)],
-        "checks": [{"name": row.get("name", row.get("context")), "state": check_state(row)}
-                   for row in status["statusCheckRollup"][:30]],
+        "title": pr["title"][:300],
+        "description": bounded_description(pr["body"] or ""),
+        "allowed_actions": [action for action in ACTIONS if action not in blocked],
+        "not_allowed": blocked,
+        "changed_files": files,
+        "main_changed_since_branch": main_changed[:MAX_MAIN_FILES] + (
+            [f"[{len(main_changed) - MAX_MAIN_FILES} more]"] if len(main_changed) > MAX_MAIN_FILES else []),
+        "diff": diff,
+        "diff_omitted_files": omitted,
+        "checks": sorted({f"{row['name']}: {row['state']}" for row in status["checks"]}),
+        "failed_check_logs": failure_logs(repo, status),
+        "commit_messages": [row["commit"]["message"][:500] for row in commits[-15:]],
+        "conversation": [{"author": (row["user"] or {}).get("login"), "body": (row["body"] or "")[:1200]}
+                         for row in comments],
+        "inline_comments": [{"path": row["path"], "line": row.get("line"), "body": (row["body"] or "")[:800]}
+                            for row in inline],
+        "reviews": shown_reviews(status["reviews"]),
+        "other_open_prs": [f"#{row['number']} {row['title'][:200]}" for row in related
+                           if row["number"] != int(number)],
     }
     # Keep PR text intact as JSON data without giving it native prompt delimiters.
-    encoded = compact(evidence).replace("<", r"\u003c")
-    if len(encoded) > MAX_EVIDENCE:
-        return result | {"reason": "The complete patch and its metadata exceed the review budget."}
-    return result | {"evidence": encoded}
+    return {"head": head, "base": merge_base, "main": main, "state": fingerprint(repo, pr, status, context), "blocked": blocked,
+            "trusted": context["trusted"], "author": (pr.get("user") or {}).get("login", ""),
+            "evidence": compact(evidence).replace("<", "\\u003c")}
 
 
-def validate_decision(decision):
-    if (not isinstance(decision, dict) or decision.keys() not in ({"action", "reason"}, {"action", "reason", "edits"})
+# ---------------------------------------------------------------- decision
+
+
+def validate_decision(decision, blocked=None):
+    if (not isinstance(decision, dict) or not {"action", "reason"} <= decision.keys() <= {"action", "reason", "edits"}
             or decision["action"] not in ACTIONS or not isinstance(decision["reason"], str)
-            or not decision["reason"].strip() or len(decision["reason"]) > MAX_REASON):
-        raise ValueError("Invalid review decision")
-    validated = {"action": decision["action"], "reason": " ".join(decision["reason"].split())}
-    if validated["action"] == "repair":
+            or not decision["reason"].strip()):
+        raise ValueError("Return exactly one of merge, repair or close with a non-empty reason.")
+    action = decision["action"]
+    if blocked and action in blocked:
+        raise ValueError(f"{action} is not allowed: {blocked[action]}.")
+    validated = {"action": action, "reason": " ".join(decision["reason"].split())[:MAX_REASON]}
+    if action == "repair":
         validated["edits"] = collect_edits(decision.get("edits"))
     elif decision.get("edits", []) != []:
         raise ValueError("Only a repair may contain edits.")
     return validated
 
 
-def base_inspector(revision):
-    """Expose bounded, literal Git reads of the reviewed base revision."""
+def safe_path(path):
+    clean = PurePosixPath(path or ".")
+    if clean.is_absolute() or ".." in clean.parts or ":" in path or len(path) > 400:
+        return None
+    return clean
+
+
+def page(lines, first_line, count, unit):
+    """Up to count numbered lines from first_line, whole lines only, within MAX_SOURCE_BYTES.
+
+    A single line longer than the budget is cut and marked; the next page starts at the first line not shown."""
+    out, size, index = [], 0, first_line
+    for line in lines[first_line - 1:first_line - 1 + count]:
+        numbered = str(index).encode() + b": " + line
+        if out and size + len(numbered) > MAX_SOURCE_BYTES:
+            break
+        if len(numbered) > MAX_SOURCE_BYTES:
+            numbered = numbered[:MAX_SOURCE_BYTES] + b" [line cut at the byte limit]\n"
+        out.append(numbered)
+        size += len(numbered)
+        index += 1
+    if not out:
+        return "No lines at that position."
+    end = index - 1
+    more = f"; continue with first_line={end + 1}" if end < len(lines) else ""
+    return f"{b''.join(out).decode(errors='replace')}\n[{unit} {first_line}-{end} of {len(lines)}{more}]"
+
+
+def repository_tools(head, base, main=None):
+    """Bounded, read-only Git access to the reviewed head, its merge base and the current main tip."""
     from agents import function_tool
 
-    if not re.fullmatch(r"[a-f0-9]{40}", revision):
-        raise ValueError("Invalid base revision")
+    revisions = {"head": head, "base": base, "main": main or base}
 
-    def inspect_base(path: str, query: str = "", first_line: int = 1) -> str:
-        """Read a file excerpt or find a fixed string under a path in the reviewed base."""
-        clean = PurePosixPath(path)
-        if clean.is_absolute() or ".." in clean.parts or ":" in path or len(path) > 400:
-            return "Supply a relative repository path."
-        if len(query) > 160 or not 1 <= first_line <= 100_000:
-            return "The query or line number exceeds the retrieval budget."
-        try:
-            if query:
-                args = ["git", "grep", "-I", "-n", "-F", "-m", "5", "-e", query, revision,
-                        "--", f":(literal){clean}"]
-                with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as git:
-                    output = git.stdout.read(MAX_SOURCE_BYTES + 1)
-                    if len(output) > MAX_SOURCE_BYTES:
-                        git.terminate()
-            else:
-                reference = f"{revision}:{clean}"
-                size = subprocess.check_output(
-                    ["git", "cat-file", "-s", reference], stderr=subprocess.DEVNULL, timeout=10,
-                )
-                if int(size) > 256_000:
-                    return "This base file exceeds the read limit. Search within the file for specific text."
-                contents = subprocess.check_output(
-                    ["git", "show", reference], stderr=subprocess.DEVNULL, timeout=10,
-                )
-                if b"\0" in contents:
-                    return "This base file is binary."
-                lines = contents.splitlines(keepends=True)
-                output = b"".join(str(index).encode() + b": " + line for index, line in enumerate(
-                    lines[first_line - 1:first_line + 119], first_line,
-                ))
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return "The reviewed base is unavailable for this path."
-        if not output:
-            return "No match or unavailable base path."
-        text = output[:MAX_SOURCE_BYTES].decode(errors="replace").replace(revision + ":", "")
+    def limited(output):
+        text = output[:MAX_SOURCE_BYTES].decode(errors="replace")
         return text + ("\n[byte limit reached]" if len(output) > MAX_SOURCE_BYTES else "")
 
-    return function_tool(inspect_base)
+    def read_file(path: str, revision: str = "head", first_line: int = 1) -> str:
+        """Read up to 150 numbered lines of a file at the PR head ("head"), where the PR branched from main ("base"), or current main ("main")."""
+        clean = safe_path(path)
+        if clean is None or revision not in revisions or not 1 <= first_line <= 200_000:
+            return "Supply a relative path, revision head, base or main, and a positive line."
+        try:
+            contents = git("show", f"{revisions[revision]}:{clean}", binary=True, timeout=20)
+        except (subprocess.SubprocessError, OSError):
+            return "The file does not exist at that revision."
+        if b"\0" in contents[:8000]:
+            return "The file is binary."
+        return page(contents.splitlines(keepends=True), first_line, 150, "lines")
+
+    def search(text: str, path: str = ".", revision: str = "head") -> str:
+        """Find a fixed string in files under a path at the PR head, base or main; returns up to 5 matching lines per file."""
+        clean = safe_path(path)
+        if clean is None or revision not in revisions or not 0 < len(text) <= 200:
+            return "Supply 1-200 characters of text, a relative path, and revision head, base or main."
+        args = ["git", "grep", "-I", "-n", "-F", "-m", "5", "-e", text, revisions[revision], "--", f":(literal){clean}"]
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+            output = process.stdout.read(MAX_SOURCE_BYTES + 1)
+            process.kill()
+        return limited(output.replace(revisions[revision].encode() + b":", b"")).rstrip() or "No match."
+
+    def file_diff(path: str, first_line: int = 1) -> str:
+        """Show the PR's diff for one file, 300 numbered diff lines from first_line; call again with the next first_line until the end."""
+        clean = safe_path(path)
+        if clean is None or not 1 <= first_line <= 1_000_000:
+            return "Supply a relative path and a positive line."
+        try:
+            lines = git("diff", "--no-color", "-U6", base, head, "--", f":(literal){clean}",
+                        binary=True, timeout=30).splitlines(keepends=True)
+        except (subprocess.SubprocessError, OSError):
+            return "The diff is unavailable."
+        if not lines:
+            return "No change to that file."
+        return page(lines, first_line, 300, "diff lines")
+
+    return [function_tool(read_file), function_tool(search), function_tool(file_diff)]
 
 
-def review_prompt(evidence):
-    return f"{CACHE_BREAKPOINT}\nReview the assigned PR using this evidence.\n{evidence}"
+ORG_PULLS_QUERY = """
+query($q: String!) {
+  search(query: $q, type: ISSUE, first: 15) {
+    nodes { ... on PullRequest { number title state mergedAt repository { nameWithOwner } } }
+  }
+}
+"""
 
 
-def decide(saved):
+READERS = {"admin", "maintain", "write", "triage", "read"}
+MAX_SCOPED_REPOSITORIES = 500  # the most an installation token can be restricted to
+
+
+def readable_repositories(repo, token, author):
+    """The owner's other installed repositories the PR author can read, for scoping the model's read token.
+
+    Runs with a metadata-only token in a process that loads no third-party code; the model's process only ever
+    holds a token restricted to this list, so its disclosure is bounded by the author's own access."""
+    if not author or author.endswith("[bot]"):
+        return []
+    names, page_number = [], 1
+    while True:
+        rows = gh("api", f"installation/repositories?per_page=100&page={page_number}", token=token)["repositories"]
+        names += [row["name"] for row in rows if row["full_name"] != repo]
+        if len(rows) < 100:
+            break
+        page_number += 1
+    readable = []
+    for name in sorted(names):
+        try:
+            level = gh("api", f"repos/{repo.split('/')[0]}/{name}/collaborators/{author}/permission",
+                       token=token)["permission"]
+        except GitHubError as exc:
+            if "HTTP 404" not in exc.output:  # not a collaborator; anything else must not silently narrow scope
+                raise
+            continue
+        if level in READERS:
+            readable.append(name)
+    return readable[:MAX_SCOPED_REPOSITORIES]
+
+
+def organization_tools(repo, token):
+    """Read-only access to the owner's other repositories the PR author can read (the token is restricted to
+    them), for companion changes and consumers."""
+    from agents import function_tool
+
+    owner = repo.split("/")[0]
+
+    def other_repository(name):
+        return re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name or "") and f"{owner}/{name}" != repo
+
+    def org_read_file(repository: str, path: str, first_line: int = 1) -> str:
+        """Read 150 numbered lines of a file on the default branch of another repository of the same owner."""
+        clean = safe_path(path)
+        if not other_repository(repository) or clean is None or not 1 <= first_line <= 200_000:
+            return "Supply another repository name (without owner), a relative path and a positive line."
+        try:
+            # Encoded, so a `?` or `#` in the path cannot add query parameters such as another ref.
+            item = gh("api", f"repos/{owner}/{repository}/contents/{quote(str(clean), safe='/')}",
+                      token=token, attempts=2)
+        except GitHubError as exc:
+            return "Not found." if "404" in exc.output else "The file is unavailable."
+        if isinstance(item, list):
+            return "Directory: " + " ".join(row["name"] for row in item[:200])
+        if item.get("encoding") != "base64":
+            return "The file is not readable text."
+        contents = base64.b64decode(item["content"])
+        if b"\0" in contents[:8000]:
+            return "The file is binary."
+        return page(contents.splitlines(keepends=True), first_line, 150, "lines")
+
+    def org_pull_requests(text: str) -> str:
+        """Search pull requests (open, merged and closed) across the owner's repositories you can read; up to 15 results."""
+        if not 0 < len(text) <= 200:
+            return "Supply 1-200 characters of search text."
+        query = f"org:{owner} is:pr {text.replace(chr(34), ' ')}"
+        try:
+            nodes = gh("api", "graphql", token=token, attempts=2,
+                       payload={"query": ORG_PULLS_QUERY, "variables": {"q": query}})["data"]["search"]["nodes"]
+        except (GitHubError, KeyError, TypeError):
+            return "The search is unavailable."
+        rows = [f"{row['repository']['nameWithOwner'].split('/')[1]}#{row['number']} "
+                f"{'MERGED' if row.get('mergedAt') else row['state']} {row['title'][:160]}"
+                for row in nodes if row]
+        return "\n".join(rows) or "No match."
+
+    return [function_tool(org_read_file), function_tool(org_pull_requests)]
+
+
+def precheck_repair(head, edits):
+    """Apply the proposed edits to the head files locally so a bad match is caught before publishing."""
+    def load(path):
+        try:
+            return git("show", f"{head}:{path}", binary=True, timeout=20).decode("utf-8")
+        except subprocess.SubprocessError:
+            return None
+    apply_edits(edits, load)
+
+
+def run_model(text, tools, attempt):
     from chack_agent import AgentConfig, Chack, ChackConfig, CredentialsConfig, LoggingConfig
     from chack_agent import ModelConfig, SessionConfig, ToolsConfig
 
@@ -280,65 +699,100 @@ def decide(saved):
                           max_runtime_minutes=20, require_task_steps_manager_init_first=False,
                           output_schema_json=SCHEMA, output_schema_name="pr_decision",
                           output_schema_strict=True, budget_tool_injection_enabled=False),
-        session=SessionConfig(max_turns=16),
+        session=SessionConfig(max_turns=60),
         tools=ToolsConfig(task_steps_manager_enabled=False),
         credentials=CredentialsConfig(codex_access_token=token),
         logging=LoggingConfig(level="WARNING"),
         system_prompt=Path(__file__).with_name("prompt.md").read_text(),
         env={},
     )
-    result = Chack(config).run(
-        session_id=f"pr-quality-review:{os.environ['GITHUB_RUN_ID']}:{os.environ['GITHUB_RUN_ATTEMPT']}",
-        tools_override=[base_inspector(saved["stamp"]["base"])],
-        max_tools_used_override=20,
-        text=review_prompt(saved["evidence"]),
-        require_task_steps_manager_init_first=False,
-    )
+    run = f"{os.environ.get('GITHUB_RUN_ID', 'local')}:{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}:{attempt}"
+    result = Chack(config).run(session_id=f"pr-quality-review:{run}", tools_override=tools,
+                               max_tools_used_override=50, text=text,
+                               require_task_steps_manager_init_first=False)
     if result.error:
-        raise RuntimeError("The reviewer failed before returning a decision")
-    return validate_decision(json.loads(result.output))
+        raise RuntimeError(f"The reviewer model failed: {str(result.error)[:300]}")
+    return json.loads(result.output)
 
 
-def check_state(row):
-    return (row.get("conclusion") or row.get("status") or row.get("state") or "UNKNOWN").upper()
+def review_tools(saved):
+    """The model's read-only tools; other repositories of the owner only for a trusted PR."""
+    # Taken out of the environment before any installed third-party code is imported.
+    org_token = os.environ.pop("ORG_READ_TOKEN", "")
+    # An outside author could otherwise steer the model into quoting private repositories in the public close
+    # reason; an untrusted PR cannot be merged on this evidence anyway. The token reaches only ORG_READ_REPOS.
+    scoped = bool(saved.get("trusted") and os.environ.get("ORG_READ_REPOS"))
+    if scoped and not org_token:
+        raise RuntimeError("No read token for the owner's other repositories; refusing to decide without them.")
+    tools = repository_tools(saved["head"], saved["base"], saved.get("main"))
+    if scoped:
+        tools += organization_tools(os.environ["GITHUB_REPOSITORY"], org_token)
+    return tools
 
 
-def validation_check():
-    return os.environ.get("REVIEW_VALIDATION_CHECK", "PR validation")
+def decide(saved, model=run_model):
+    text = f"{CACHE_BREAKPOINT}\nReview this pull request.\n{saved['evidence']}"
+    tools = review_tools(saved) if model is run_model else []
+    problem = ""
+    for attempt in range(DECISION_ATTEMPTS):
+        prompt = text if not problem else (
+            f"{text}\n\nYour previous answer was rejected: {problem} Decide again within allowed_actions.")
+        try:
+            decision = validate_decision(model(prompt, tools, attempt), saved["blocked"])
+            if decision["action"] == "repair":
+                precheck_repair(saved["head"], decision["edits"])
+            return decision
+        except (ValueError, json.JSONDecodeError) as exc:
+            problem = str(exc)[:500]
+    raise RuntimeError(f"The reviewer returned no valid decision: {problem}")
 
 
-def validation_pending(status):
-    return not any(
-        row.get("name") == validation_check() and row.get("status") == "COMPLETED"
-        for row in status["statusCheckRollup"]
-    )
+# ---------------------------------------------------------------- publication
 
 
-def check_gate(status):
-    checks = status["statusCheckRollup"]
-    if not any(row.get("name") == validation_check() and check_state(row) == "SUCCESS" for row in checks):
-        return f"The {validation_check()} check has not passed on the reviewed head."
-    if any(check_state(row) not in {"SUCCESS", "NEUTRAL", "SKIPPED"} for row in checks):
-        return "Other GitHub checks are pending or did not pass."
-    return ""
+def requeue(repo, number, head, token):
+    """Start a fresh review of the same PR (the PR or main changed, or GitHub refused the merge)."""
+    workflow = own_workflow()
+    attempt = int(os.environ.get("REVIEW_ATTEMPT") or 0)
+    if attempt >= 3:
+        summary("Three reviews in a row were overtaken by changes; the hourly sweep reviews this PR again.")
+        return
+    inputs = {"pr": str(number), "apply": "true", "attempt": str(attempt + 1)}
+    if head and dispatch_trusted(repo, head):
+        inputs["trusted_head"] = head  # keep a maintainer's authorization for this head only
+    branch = gh("api", f"repos/{repo}")["default_branch"]
+    # Dispatched as this reviewer's App, so the new run can tell its carried authorization from a forged one.
+    gh("api", "--method", "POST", f"repos/{repo}/actions/workflows/{workflow}/dispatches",
+       payload={"ref": branch, "inputs": inputs}, token=token)
 
 
-def merge_ready(status):
-    state = status["mergeStateStatus"]
-    # GitHub can mark the PR unstable while this workflow's publish job is
-    # running. Required checks are still enforced by GitHub at merge time.
-    return state == "CLEAN" or (state == "UNSTABLE" and status.get("reviewerChecks", False))
+def close_pr(repo, number, reason, head, token):
+    """Explain once, then close; returns False when the PR moved to a new head first."""
+    body = (f"Final quality review closed this PR: {reason}\n\nPush a fix and reopen the PR to get a new review."
+            .replace("@", "@" + chr(0x200b)))
+    pr = gh("api", endpoint(repo, number))
+    if pr["head"]["sha"] != head:
+        return False
+    latest = newest(f"repos/{repo}/issues/{number}/comments", pr.get("comments", 0), count=1)
+    if latest and latest[0]["body"] == body:  # a retried close does not post the reason twice
+        comment = latest[0]
+    else:
+        comment = gh("api", f"repos/{repo}/issues/{number}/comments", "-f", f"body={body}", token=token)
 
+    def withdraw():  # never leave a "closed" explanation on an open PR
+        gh("api", "--method", "DELETE", f"repos/{repo}/issues/comments/{comment['id']}", token=token)
 
-def summary(message):
-    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as file:
-        # Keep reviewer output as literal text in the run summary.
-        file.write("\n    " + message.replace("\n", "\n    ") + "\n")
-
-
-def comment(repo, number, action, reason, token=None):
-    explanation = f"Automated PR review ({action}): {reason}".replace("@", "@\u200b")
-    gh("api", f"repos/{repo}/issues/{number}/comments", "-f", f"body={explanation}", token=token)
+    try:
+        closed = gh("api", "--method", "PATCH", endpoint(repo, number), "-f", "state=closed", token=token)
+    except GitHubError:
+        withdraw()
+        raise
+    # The close records the head it closed; a push that landed after the check above is unreviewed: undo the close.
+    if closed["head"]["sha"] != head:
+        gh("api", "--method", "PATCH", endpoint(repo, number), "-f", "state=open", token=token)
+        withdraw()
+        return False
+    return True
 
 
 def publish(repo, number, entry, apply):
@@ -347,103 +801,154 @@ def publish(repo, number, entry, apply):
     summary(f"PR #{number}: {action}. {reason}")
     if not apply:
         return
-
-    deadline = time.monotonic() + WAIT_FOR_CHECKS
-    while True:
-        pr, status = pr_state(repo, number)
-        if (pr["state"] != "open" or pr["updated_at"] != entry["updated"]
-                or stamp(pr, status) != entry["stamp"]):
-            summary("No action applied: PR state, commits, or reviews changed after the review.")
-            return
-        if entry["protected"] or pr["draft"] or pr["base"]["ref"] != pr["base"]["repo"]["default_branch"]:
-            summary("No action applied: workflow or policy change, draft, or non-default target requires review.")
-            return
-        if action == "merge" and status["reviewDecision"] in {"CHANGES_REQUESTED", "REVIEW_REQUIRED"}:
-            summary("No action applied: GitHub requires review or a reviewer requested changes.")
-            return
-        if action in {"close", "repair"}:
-            break
-        gate = check_gate(status)
-        if not gate and merge_ready(status):
-            break
-        states = {check_state(row) for row in status["statusCheckRollup"]}
-        waiting = (not states or bool(states & {"PENDING", "QUEUED", "IN_PROGRESS", "EXPECTED", "REQUESTED"}))
-        if not waiting or time.monotonic() >= deadline:
-            summary(f"No merge applied: {gate or 'GitHub does not mark the PR mergeable.'}")
-            return
-        time.sleep(20)
-
     token = os.environ.get("PR_REVIEW_GITHUB_TOKEN")
     if not token:
-        raise RuntimeError(f"The reviewer needs its repository GitHub App token to {action} this PR.")
-    if action != "repair":
-        comment(repo, number, action, reason, token=token)
-    latest, latest_status = pr_state(repo, number)
-    if latest["state"] != "open" or stamp(latest, latest_status) != entry["stamp"]:
-        summary("PR changed before the final action. The review comment was retained.")
+        raise RuntimeError("The reviewer has no GitHub App token to publish its decision.")
+    pr, status = pr_state(repo, number)
+    if pr["state"] != "open":
+        summary("Nothing applied: the PR was closed during the review.")
         return
-
+    if pr["head"]["sha"] != entry["head"]:
+        summary("Nothing applied: new commits arrived during the review; they get their own review.")
+        return
+    if pr["draft"] or pr["base"]["ref"] != pr["base"]["repo"]["default_branch"]:
+        summary("Nothing applied: the PR became a draft or was retargeted during the review.")
+        return
+    if fingerprint(repo, pr, status) != entry["state"]:
+        summary("Main, checks, reviews or the description changed after the review; reviewing again.")
+        requeue(repo, number, entry["head"], token)
+        return
     api = endpoint(repo, number)
-    if action == "repair":
-        if latest["changed_files"] > MAX_FILES:
-            raise RuntimeError("The current PR exceeds the repair file budget.")
-        try:
-            commit = commit_repair(gh, repo, number, latest, decision["edits"], token)
-        except ValueError as exc:
-            raise RuntimeError(f"GitHub could not apply the proposed repair: {exc}") from exc
-        # Updating the branch is atomic, but the pull request view can lag it.
-        deadline = time.monotonic() + 40
-        while True:
-            confirmed = gh("api", api)
-            head = confirmed["head"]["sha"]
-            if head == commit["oid"]:
-                break
-            if (confirmed["state"] != "open" or head != latest["head"]["sha"]
-                    or time.monotonic() >= deadline):
-                raise RuntimeError("GitHub did not confirm the repair as the current PR head.")
-            time.sleep(2)
-        comment(repo, number, "repair", reason, token=token)
-        summary(f"GitHub confirmed repair {commit['oid']}. The new head needs its own review and checks.")
-        return
-    if action == "merge":
-        if check_gate(latest_status) or not merge_ready(latest_status):
-            summary("GitHub checks or mergeability changed before merge.")
+    if action == "close":
+        if not close_pr(repo, number, reason, entry["head"], token):
+            summary("Nothing applied: new commits arrived during the review; they get their own review.")
             return
-        response = gh("api", "--method", "PUT", f"{api}/merge", "-f", f"sha={latest['head']['sha']}",
-                      "-f", "merge_method=squash", token=token)
-        if not response.get("merged"):
-            raise RuntimeError("GitHub did not confirm the requested merge")
+    elif action == "repair":
+        try:
+            commit = commit_repair(gh, repo, number, pr, decision["edits"], reason, token)
+        except (ValueError, GitHubError) as exc:
+            if gh("api", api)["head"]["sha"] != entry["head"]:
+                summary("Nothing applied: new commits arrived during the review; they get their own review.")
+                return
+            raise RuntimeError(f"The repair could not be committed: {exc} {getattr(exc, 'output', '')[-300:]}") from exc
+        summary(f"Repair {commit['oid']} committed; checks and a new review run on it.")
+        return
     else:
-        gh("api", "--method", "PATCH", api, "-f", "state=closed", token=token)
+        try:
+            response = gh("api", "--method", "PUT", f"{api}/merge", "-f", f"sha={entry['head']}",
+                          "-f", "merge_method=squash", "-f", f"commit_title={pr['title'][:200]} (#{number})",
+                          "-f", f"commit_message=Final quality review: {reason}", token=token, attempts=2)
+        except GitHubError as exc:
+            if "workflow" in exc.output and "permission" in exc.output:
+                raise RuntimeError("The GitHub App needs the Workflows write permission to merge "
+                                   "a PR that changes workflow files.") from exc
+            if re.search(r"HTTP 40[59]", exc.output):
+                summary("GitHub refused the merge (base moved or head changed); reviewing again.")
+                requeue(repo, number, entry["head"], token)
+                return
+            raise
+        if not response.get("merged"):
+            raise RuntimeError("GitHub did not confirm the merge.")
     confirmed = gh("api", api)
     if confirmed["state"] != "closed" or confirmed["merged"] != (action == "merge"):
-        raise RuntimeError(f"GitHub did not confirm the final {action} state")
+        raise RuntimeError(f"GitHub did not confirm the final {action} state.")
     summary(f"GitHub confirmed {action}.")
 
 
-def validation_pr(repo, event):
-    """Match a public validation run to the open PR at the same head SHA."""
-    run = event.get("workflow_run") or {}
-    if run.get("event") != "pull_request" or run.get("path") != ".github/workflows/pr-validation.yml":
-        return ""
-    origin = run.get("head_repository") or {}
-    owner = (origin.get("owner") or {}).get("login")
-    branch = run.get("head_branch")
-    if not owner or not branch or not run.get("head_sha"):
-        return ""
-    rows = gh("api", "--method", "GET", f"repos/{repo}/pulls", "-f", "state=open", "-f", "base=main",
-              "-f", f"head={owner}:{branch}", "-f", "per_page=30")
-    matches = [
-        row["number"] for row in rows
-        if row["head"]["sha"] == run["head_sha"]
-        and (row["head"]["repo"] or {}).get("id") == origin.get("id")
-    ]
-    return str(matches[0]) if len(matches) == 1 else ""
+# ---------------------------------------------------------------- sweep
+
+SWEEP_IDLE_SECONDS = 40 * 60
+STALE_RUN_SECONDS = 2 * 3600  # longer than the review (50 min) and publish (10 min) job timeouts
 
 
-def action_output(key, value):
-    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
-        file.write(f"{key}={value}\n")
+def listing(path, token, key=None, pages=30):
+    """Every item of a paginated GitHub listing (100 per page, at most `pages` pages)."""
+    rows = []
+    for page in range(1, pages + 1):
+        data = gh("api", f"{path}&per_page=100&page={page}", token=token)
+        batch = data[key] if key else data
+        rows += batch
+        if len(batch) < 100:
+            break
+    return rows
+
+
+def sweep(token):
+    """Start a review for every open, ready PR that has been idle without a decision."""
+    repos = []
+    page = 1
+    while True:
+        data = gh("api", f"installation/repositories?per_page=100&page={page}", token=token)
+        repos += [row["full_name"] for row in data["repositories"] if not row["archived"]]
+        if len(data["repositories"]) < 100:
+            break
+        page += 1
+    started, failed = 0, 0
+    for repo in repos:
+        try:
+            started += sweep_repository(repo, token)
+        except GitHubError:
+            # One unreadable repository must not hide the others; the run still fails so it is seen and retried.
+            failed += 1
+    # Only counts are printed: this log may be visible more widely than the repositories.
+    summary(f"Started {started} review(s) across {len(repos)} repositories.")
+    if failed:
+        raise RuntimeError(f"{failed} repositories could not be swept.")
+
+
+def sweep_repository(repo, token):
+    """Dispatch reviews for one repository's idle PRs; returns how many started."""
+    try:
+        workflow = gh("api", f"repos/{repo}/actions/workflows/pr-review.yml", token=token)
+    except GitHubError as exc:
+        if "HTTP 404" in exc.output:  # this repository has no reviewer
+            return 0
+        raise
+    started = 0
+    pulls = listing(f"repos/{repo}/pulls?state=open", token)
+    default = pulls[0]["base"]["repo"]["default_branch"] if pulls else ""
+    idle = [row for row in pulls if not row["draft"] and row["base"]["ref"] == default
+            and iso_age(row["updated_at"]) > SWEEP_IDLE_SECONDS]
+    if not idle:
+        return 0
+    active = set()
+    for state in ("requested", "queued", "in_progress", "waiting", "pending"):
+        for run in listing(f"repos/{repo}/actions/workflows/{workflow['id']}/runs?status={state}", token,
+                           key="workflow_runs"):
+            numbers = set(re.findall(r"\b(\d+)\b", run["display_title"]))
+            # A rerun keeps its run's creation time; its own attempt started at run_started_at.
+            if iso_age(max(filter(None, (run["created_at"], run.get("run_started_at"))))) < STALE_RUN_SECONDS:
+                active |= numbers
+            elif numbers & {str(row["number"]) for row in idle}:
+                # A review that never started or hung past every job timeout is replaced.
+                gh("api", "--method", "POST", f"repos/{repo}/actions/runs/{run['id']}/cancel", token=token)
+    for row in idle:
+        if str(row["number"]) in active:
+            continue
+        gh("api", "--method", "POST", f"repos/{repo}/actions/workflows/{workflow['id']}/dispatches", token=token,
+           payload={"ref": default, "inputs": {"pr": str(row["number"]), "apply": "true"}})
+        started += 1
+    return started
+
+
+# ---------------------------------------------------------------- entry point
+
+
+def resolve_pr(repo):
+    number = os.environ.get("REVIEW_PR", "")
+    if number or os.environ.get("GITHUB_EVENT_NAME") != "workflow_run":
+        return number
+    run = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text()).get("workflow_run") or {}
+    if run.get("event") != "pull_request":
+        return ""
+    numbers = [str(row["number"]) for row in run.get("pull_requests") or []
+               if (row.get("base") or {}).get("repo", {}).get("name") == repo.split("/")[1]]
+    if numbers:
+        return numbers[0]
+    # Fork PRs are not listed on the run; match the exact open head instead.
+    rows = gh("api", "--method", "GET", f"repos/{repo}/pulls", "-f", "state=open", "-f", "per_page=100")
+    matches = [str(row["number"]) for row in rows if row["head"]["sha"] == run.get("head_sha")]
+    return matches[0] if len(matches) == 1 else ""
 
 
 def main():
@@ -452,29 +957,40 @@ def main():
         raise ValueError("Invalid repository")
     state_file = Path(os.environ["RUNNER_TEMP"]) / "pr-review-snapshot.json"
     mode = sys.argv[1]
+    if mode == "sweep":
+        sweep(os.environ["PR_REVIEW_GITHUB_TOKEN"])
+        return
+    if mode == "scope":
+        saved = json.loads(state_file.read_text())
+        token = os.environ.pop("ORG_SCOPE_TOKEN")
+        try:
+            names = readable_repositories(repo, token, saved["author"]) if saved["trusted"] else []
+        finally:
+            gh("api", "--method", "DELETE", "installation/token", token=token)  # owner-wide: never outlive this step
+        action_output("repositories", ",".join(names))
+        return
     if mode == "review":
         saved = json.loads(state_file.read_text())
-        result = {key: saved[key] for key in ("stamp", "protected", "updated")}
-        result["decision"] = decide(saved)
-        action_output("decision", compact(result))
+        action_output("decision", compact({"head": saved["head"], "state": saved["state"],
+                                           "decision": decide(saved)}))
         return
-    number = os.environ.get("REVIEW_PR", "")
-    if mode == "snapshot" and not number and os.environ.get("GITHUB_EVENT_NAME") == "workflow_run":
-        number = validation_pr(repo, json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text()))
-        if not number:
-            summary("No open PR matched this validation run.")
-            return
+    number = resolve_pr(repo) if mode == "snapshot" else os.environ.get("REVIEW_PR", "")
+    if mode == "snapshot" and not number:
+        summary("No open PR matches this event.")
+        return
     if not re.fullmatch(r"[1-9][0-9]*", number):
         raise ValueError("Invalid PR number")
     if mode == "snapshot":
         saved = snapshot(repo, number)
-        if "reason" in saved:
-            summary(f"Review could not run: {saved['reason']}")
+        if "evidence" not in saved:
+            summary(f"PR #{number}: {saved['reason']}")
             return
         state_file.write_text(compact(saved))
+        action_output("trusted", "true" if saved["trusted"] else "false")
         action_output("pr", number)
     elif mode == "publish":
-        publish(repo, number, json.loads(os.environ["REVIEW_DECISION"]), os.environ["REVIEW_APPLY"] == "true")
+        entry = json.loads(os.environ["REVIEW_DECISION"])
+        publish(repo, number, entry, os.environ.get("REVIEW_APPLY") == "true")
     else:
         raise ValueError(f"Unknown mode: {mode}")
 
