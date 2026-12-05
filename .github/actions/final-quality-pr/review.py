@@ -96,7 +96,7 @@ query($owner: String!, $repo: String!, $number: Int!, $after: String) {
     pullRequest(number: $number) {
       headRefOid
       mergeable
-      latestReviews(first: 30) { nodes { state body } }
+      latestReviews(first: 100) { pageInfo { hasNextPage } nodes { state body } }
       commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
         nodes {
@@ -179,6 +179,9 @@ def pr_state(repo, number):
     reviewer = f"/{repo}/actions/workflows/{own_workflow()}"
     status["checks"] = [row for row in rows if row.get("workflow") != reviewer]
     status["mergeable"] = data["mergeable"]
+    if data["latestReviews"]["pageInfo"]["hasNextPage"]:
+        # An unread change request could be merged over; refuse rather than judge a partial list.
+        raise RuntimeError("The PR has more than 100 reviewers' latest reviews; review it by hand.")
     status["reviews"] = [{"state": row["state"], "body": (row["body"] or "")[:800]}
                          for row in data["latestReviews"]["nodes"] if row["state"] != "PENDING"]
     return pr, status
@@ -365,6 +368,14 @@ def newest(path, total, count=10):
     return rows[-count:]
 
 
+def shown_reviews(reviews):
+    """Every outstanding change request, then the newest other reviews up to ten in all."""
+    blocking = [row for row in reviews if row["state"] == "CHANGES_REQUESTED"]
+    others = [row for row in reviews if row["state"] != "CHANGES_REQUESTED"]
+    room = 10 - len(blocking)
+    return blocking + (others[-room:] if room > 0 else [])
+
+
 def bounded_description(body):
     if len(body) <= MAX_DESCRIPTION:
         return body
@@ -454,7 +465,7 @@ def snapshot(repo, number):
                          for row in comments],
         "inline_comments": [{"path": row["path"], "line": row.get("line"), "body": (row["body"] or "")[:800]}
                             for row in inline],
-        "reviews": status["reviews"][:10],
+        "reviews": shown_reviews(status["reviews"]),
         "other_open_prs": [f"#{row['number']} {row['title'][:200]}" for row in related
                            if row["number"] != int(number)],
     }
@@ -572,26 +583,43 @@ query($q: String!) {
 
 
 READERS = {"admin", "maintain", "write", "triage", "read"}
+MAX_SCOPED_REPOSITORIES = 500  # the most an installation token can be restricted to
 
 
-def organization_tools(repo, token, reader):
-    """Read-only access to the owner's other repositories that the PR author can read, for companion changes and
-    consumers. The token reaches every installed repository, but the model's reason is published on the PR, so
-    disclosure is bounded by the author's own access, checked per repository."""
+def readable_repositories(repo, token, author):
+    """The owner's other installed repositories the PR author can read, for scoping the model's read token.
+
+    Runs with a metadata-only token in a process that loads no third-party code; the model's process only ever
+    holds a token restricted to this list, so its disclosure is bounded by the author's own access."""
+    if not author or author.endswith("[bot]"):
+        return []
+    names, page_number = [], 1
+    while True:
+        rows = gh("api", f"installation/repositories?per_page=100&page={page_number}", token=token)["repositories"]
+        names += [row["name"] for row in rows if row["full_name"] != repo]
+        if len(rows) < 100:
+            break
+        page_number += 1
+    readable = []
+    for name in sorted(names):
+        try:
+            level = gh("api", f"repos/{repo.split('/')[0]}/{name}/collaborators/{author}/permission",
+                       token=token)["permission"]
+        except GitHubError as exc:
+            if "HTTP 404" not in exc.output:  # not a collaborator; anything else must not silently narrow scope
+                raise
+            continue
+        if level in READERS:
+            readable.append(name)
+    return readable[:MAX_SCOPED_REPOSITORIES]
+
+
+def organization_tools(repo, token):
+    """Read-only access to the owner's other repositories the PR author can read (the token is restricted to
+    them), for companion changes and consumers."""
     from agents import function_tool
 
     owner = repo.split("/")[0]
-    access = {}
-
-    def readable(name):
-        if name not in access:
-            try:
-                access[name] = bool(reader) and not reader.endswith("[bot]") and gh(
-                    "api", f"repos/{owner}/{name}/collaborators/{reader}/permission",
-                    token=token, attempts=2)["permission"] in READERS
-            except (GitHubError, KeyError, TypeError):
-                access[name] = False  # unknown access is no access
-        return access[name]
 
     def other_repository(name):
         return re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name or "") and f"{owner}/{name}" != repo
@@ -601,8 +629,6 @@ def organization_tools(repo, token, reader):
         clean = safe_path(path)
         if not other_repository(repository) or clean is None or not 1 <= first_line <= 200_000:
             return "Supply another repository name (without owner), a relative path and a positive line."
-        if not readable(repository):
-            return "Not found."  # the same answer as a missing repository, so access reveals nothing
         try:
             # Encoded, so a `?` or `#` in the path cannot add query parameters such as another ref.
             item = gh("api", f"repos/{owner}/{repository}/contents/{quote(str(clean), safe='/')}",
@@ -630,7 +656,7 @@ def organization_tools(repo, token, reader):
             return "The search is unavailable."
         rows = [f"{row['repository']['nameWithOwner'].split('/')[1]}#{row['number']} "
                 f"{'MERGED' if row.get('mergedAt') else row['state']} {row['title'][:160]}"
-                for row in nodes if row and readable(row["repository"]["nameWithOwner"].split("/")[1])]
+                for row in nodes if row]
         return "\n".join(rows) or "No match."
 
     return [function_tool(org_read_file), function_tool(org_pull_requests)]
@@ -680,12 +706,13 @@ def review_tools(saved):
     # Taken out of the environment before any installed third-party code is imported.
     org_token = os.environ.pop("ORG_READ_TOKEN", "")
     # An outside author could otherwise steer the model into quoting private repositories in the public close
-    # reason; an untrusted PR cannot be merged on this evidence anyway.
-    if saved.get("trusted") and not org_token:
+    # reason; an untrusted PR cannot be merged on this evidence anyway. The token reaches only ORG_READ_REPOS.
+    scoped = bool(saved.get("trusted") and os.environ.get("ORG_READ_REPOS"))
+    if scoped and not org_token:
         raise RuntimeError("No read token for the owner's other repositories; refusing to decide without them.")
     tools = repository_tools(saved["head"], saved["base"], saved.get("main"))
-    if saved.get("trusted"):
-        tools += organization_tools(os.environ["GITHUB_REPOSITORY"], org_token, saved.get("author", ""))
+    if scoped:
+        tools += organization_tools(os.environ["GITHUB_REPOSITORY"], org_token)
     return tools
 
 
@@ -908,6 +935,15 @@ def main():
     mode = sys.argv[1]
     if mode == "sweep":
         sweep(os.environ["PR_REVIEW_GITHUB_TOKEN"])
+        return
+    if mode == "scope":
+        saved = json.loads(state_file.read_text())
+        token = os.environ.pop("ORG_SCOPE_TOKEN")
+        try:
+            names = readable_repositories(repo, token, saved["author"]) if saved["trusted"] else []
+        finally:
+            gh("api", "--method", "DELETE", "installation/token", token=token)  # owner-wide: never outlive this step
+        action_output("repositories", ",".join(names))
         return
     if mode == "review":
         saved = json.loads(state_file.read_text())

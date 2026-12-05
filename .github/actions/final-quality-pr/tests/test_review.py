@@ -105,7 +105,7 @@ def test_every_check_page_is_read(monkeypatch, pull_request):
         later = any(str(arg).startswith("after=") for arg in args)
         nodes = [node(100 + n) for n in range(30)] + [node(130, "FAILURE")] if later else [node(n) for n in range(100)]
         return {"data": {"repository": {"pullRequest": {
-            "headRefOid": pull_request["head"]["sha"], "mergeable": "MERGEABLE", "latestReviews": {"nodes": []},
+            "headRefOid": pull_request["head"]["sha"], "mergeable": "MERGEABLE", "latestReviews": {"pageInfo": {"hasNextPage": False}, "nodes": []},
             "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
                 "pageInfo": {"hasNextPage": not later, "endCursor": "c1"}, "nodes": nodes}}}}]}}}}}
 
@@ -124,6 +124,7 @@ def saved():
 
 def test_review_refuses_to_decide_without_the_owner_read_token(monkeypatch, saved):
     monkeypatch.delenv("ORG_READ_TOKEN", raising=False)
+    monkeypatch.setenv("ORG_READ_REPOS", "backend")
     monkeypatch.setattr(review, "repository_tools", lambda head, base, main: [])
 
     with pytest.raises(RuntimeError, match="other repositories"):
@@ -149,14 +150,23 @@ def test_the_owner_read_token_is_gone_before_third_party_code_loads(monkeypatch,
 def test_only_a_trusted_pr_can_read_the_owners_other_repositories(monkeypatch, saved, trusted):
     monkeypatch.setenv("GITHUB_REPOSITORY", "org/repo")
     monkeypatch.delenv("ORG_READ_TOKEN", raising=False)
+    monkeypatch.setenv("ORG_READ_REPOS", "backend")
     if trusted:
-        monkeypatch.setenv("ORG_READ_TOKEN", "owner-wide")
+        monkeypatch.setenv("ORG_READ_TOKEN", "scoped")
     monkeypatch.setattr(review, "repository_tools", lambda head, base, main: ["read_file"])
-    monkeypatch.setattr(review, "organization_tools", lambda repo, token, reader: [f"org_read_file({token}, {reader})"])
+    monkeypatch.setattr(review, "organization_tools", lambda repo, token: [f"org_read_file({token})"])
 
-    tools = review.review_tools(dict(saved, trusted=trusted, author="dev"))
+    tools = review.review_tools(dict(saved, trusted=trusted))
 
-    assert tools == (["read_file", "org_read_file(owner-wide, dev)"] if trusted else ["read_file"])
+    assert tools == (["read_file", "org_read_file(scoped)"] if trusted else ["read_file"])
+
+
+def test_an_author_who_can_read_no_other_repository_is_judged_without_them(monkeypatch, saved):
+    monkeypatch.delenv("ORG_READ_TOKEN", raising=False)
+    monkeypatch.setenv("ORG_READ_REPOS", "")
+    monkeypatch.setattr(review, "repository_tools", lambda head, base, main: ["read_file"])
+
+    assert review.review_tools(saved) == ["read_file"]
 
 
 def test_snapshot_reports_whether_the_pr_is_trusted(monkeypatch, github_env, pull_request, status, writers):
@@ -228,7 +238,7 @@ def test_reviewer_ignores_its_own_jobs_when_waiting_for_checks(monkeypatch, pull
     monkeypatch.setenv("GITHUB_WORKFLOW_REF", "org/repo/.github/workflows/pr-review.yml@refs/heads/main")
     graph = {"data": {"repository": {"pullRequest": {
         "headRefOid": pull_request["head"]["sha"], "mergeable": "MERGEABLE",
-        "latestReviews": {"nodes": []},
+        "latestReviews": {"pageInfo": {"hasNextPage": False}, "nodes": []},
         "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
             "pageInfo": {"hasNextPage": False},
             "nodes": [
@@ -928,7 +938,6 @@ def test_organization_tools_read_companion_repositories_with_the_read_token(monk
     import base64
 
     github = FakeGitHub({
-        "collaborators/dev/permission": {"permission": "write"},
         "repos/org/backend/contents/api/queue.py": {
             "encoding": "base64", "content": base64.b64encode(b"def consume(row):\n    return row['website_queue']\n").decode()},
         "graphql": {"data": {"search": {"nodes": [
@@ -936,7 +945,7 @@ def test_organization_tools_read_companion_repositories_with_the_read_token(monk
              "repository": {"nameWithOwner": "org/backend"}}]}}},
     })
     monkeypatch.setattr(review, "gh", github)
-    read, pulls = review.organization_tools("org/infra", "read-token", "dev")
+    read, pulls = review.organization_tools("org/infra", "read-token")
 
     assert invoke(read, repository="backend", path="api/queue.py").splitlines()[1] == "2:     return row['website_queue']"
     assert invoke(pulls, text="website_queue") == "backend#444 MERGED Read website_queue"
@@ -946,30 +955,84 @@ def test_organization_tools_read_companion_repositories_with_the_read_token(monk
     assert "another repository" in invoke(read, repository="../x", path="x.py")
 
 
-def test_other_repositories_are_limited_to_what_the_author_can_read(monkeypatch):
-    import base64
-    secret = {"encoding": "base64", "content": base64.b64encode(b"PRIVATE = 1\n").decode()}
-    github = FakeGitHub({
-        "repos/org/shared/collaborators/contractor/permission": {"permission": "read"},
-        "repos/org/private/collaborators/contractor/permission": review.GitHubError("gh", "HTTP 404: Not Found"),
-        "contents/": secret,
-        "graphql": {"data": {"search": {"nodes": [
-            {"number": 1, "title": "Shared", "state": "OPEN", "mergedAt": None, "repository": {"nameWithOwner": "org/shared"}},
-            {"number": 2, "title": "Private", "state": "OPEN", "mergedAt": None, "repository": {"nameWithOwner": "org/private"}}]}}},
-    })
-    monkeypatch.setattr(review, "gh", github)
-    read, pulls = review.organization_tools("org/repo", "owner-wide", "contractor")
+def test_the_read_token_is_scoped_to_what_the_author_can_read(monkeypatch, tmp_path):
+    names = ["repo", "shared", "private", "archive"] + [f"r{n}" for n in range(97)] + ["late"]
+    pages = {1: names[:100], 2: names[100:]}
 
-    assert invoke(read, repository="private", path="x.py") == "Not found."
-    assert "PRIVATE" in invoke(read, repository="shared", path="x.py")
-    assert invoke(pulls, text="anything") == "shared#1 OPEN Shared"
-    assert not any("repos/org/private/contents" in " ".join(c["args"]) for c in github.calls)
+    def listing(*args):
+        page_number = int(args[1].rsplit("=", 1)[1])
+        return {"repositories": [{"name": n, "full_name": f"org/{n}"} for n in pages[page_number]]}
+
+    def permission(*args):
+        name = args[1].split("/")[2]
+        if name == "private" or name.startswith("r"):
+            raise review.GitHubError("gh", "HTTP 404: Not Found")
+        return {"permission": {"shared": "read", "late": "write", "archive": "none"}[name]}
+
+    github = FakeGitHub({"installation/repositories": listing, "/permission": permission, "installation/token": {}})
+    monkeypatch.setattr(review, "gh", github)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "org/repo")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out"))
+    monkeypatch.setenv("ORG_SCOPE_TOKEN", "owner-wide")
+    (tmp_path / "pr-review-snapshot.json").write_text('{"trusted": true, "author": "contractor"}')
+    monkeypatch.setattr(review.sys, "argv", ["review.py", "scope"])
+
+    review.main()
+
+    assert "repositories=late,shared" in (tmp_path / "out").read_text()
+    assert github.calls[-1]["args"][:4] == ("api", "--method", "DELETE", "installation/token")
+    assert "ORG_SCOPE_TOKEN" not in review.os.environ
+
+
+def test_the_owner_wide_token_is_revoked_even_when_scoping_fails(monkeypatch, tmp_path):
+    github = FakeGitHub({"installation/repositories": {"repositories": [{"name": "x", "full_name": "org/x"}]},
+                         "/permission": review.GitHubError("gh", "HTTP 403: Resource not accessible"),
+                         "installation/token": {}})
+    monkeypatch.setattr(review, "gh", github)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "org/repo")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("ORG_SCOPE_TOKEN", "owner-wide")
+    (tmp_path / "pr-review-snapshot.json").write_text('{"trusted": true, "author": "dev"}')
+    monkeypatch.setattr(review.sys, "argv", ["review.py", "scope"])
+
+    with pytest.raises(review.GitHubError):
+        review.main()
+
+    assert github.calls[-1]["args"][:4] == ("api", "--method", "DELETE", "installation/token")
+
+
+def test_a_bot_author_reads_no_other_repository():
+    assert review.readable_repositories("org/repo", "token", "dependabot[bot]") == []
+
+
+def test_every_change_request_is_shown_and_too_many_reviews_fail(monkeypatch, pull_request):
+    reviews = ([{"state": "CHANGES_REQUESTED", "body": "Handle the empty queue."}]
+               + [{"state": "APPROVED", "body": f"ok {n}"} for n in range(20)])
+    more = {"value": False}
+
+    def graph(*args):
+        return {"data": {"repository": {"pullRequest": {
+            "headRefOid": pull_request["head"]["sha"], "mergeable": "MERGEABLE",
+            "latestReviews": {"pageInfo": {"hasNextPage": more["value"]}, "nodes": reviews},
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}]}}}}}
+
+    monkeypatch.setattr(review, "gh", FakeGitHub({"graphql": graph, "pulls/1": pull_request}))
+    _, status = review.pr_state("org/repo", "1")
+    shown = review.shown_reviews(status["reviews"])
+
+    assert shown[0]["body"] == "Handle the empty queue." and len(shown) == 10
+    assert [row["body"] for row in shown[1:]] == [f"ok {n}" for n in range(11, 20)]
+    more["value"] = True
+    with pytest.raises(RuntimeError, match="more than 100"):
+        review.pr_state("org/repo", "1")
 
 
 def test_a_path_cannot_choose_another_ref(monkeypatch):
-    github = FakeGitHub({"permission": {"permission": "write"}, "contents/": review.GitHubError("gh", "HTTP 404")})
+    github = FakeGitHub({"contents/": review.GitHubError("gh", "HTTP 404")})
     monkeypatch.setattr(review, "gh", github)
-    read, _ = review.organization_tools("org/repo", "owner-wide", "dev")
+    read, _ = review.organization_tools("org/repo", "scoped")
 
     invoke(read, repository="backend", path="app.py?ref=unreviewed")
 

@@ -52,16 +52,39 @@ runs:
       run: python3 "$GITHUB_ACTION_PATH/review.py" snapshot
     # Minted before any third-party runtime is installed, so no installed code ever runs
     # while the App private key is present in this job.
-    - name: Mint a read-only token for companion repositories
-      # Only for a trusted PR (author with write access, or a maintainer started the review); for one, the review
-      # fails without it instead of deciding blind. An outside author's PR never gets other repositories.
+    - name: Mint a metadata-only token to find the author's readable repositories
+      # Only for a trusted PR (author with write access, or a maintainer started the review). An outside author's PR
+      # never gets other repositories. This owner-wide token never reaches the model's process: the next step,
+      # which loads no third-party code, uses and revokes it.
       if: steps.snapshot.outputs.pr != '' && steps.snapshot.outputs.trusted == 'true'
+      id: org-scope
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ inputs.app-client-id }}
+        private-key: ${{ inputs.app-private-key }}
+        owner: ${{ github.repository_owner }}
+        permission-metadata: read
+        skip-token-revoke: true
+    - name: List the other repositories the PR author can read
+      if: steps.org-scope.outputs.token != ''
+      id: scope
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        ORG_SCOPE_TOKEN: ${{ steps.org-scope.outputs.token }}
+      run: python3 "$GITHUB_ACTION_PATH/review.py" scope
+    # Minted before any third-party runtime is installed, so no installed code ever runs
+    # while the App private key is present in this job.
+    - name: Mint a read-only token for those repositories
+      # The review fails without it instead of deciding blind; an author who can read no other repository gets none.
+      if: steps.scope.outputs.repositories != ''
       id: org-read
       uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
       with:
         client-id: ${{ inputs.app-client-id }}
         private-key: ${{ inputs.app-private-key }}
         owner: ${{ github.repository_owner }}
+        repositories: ${{ steps.scope.outputs.repositories }}
         permission-contents: read
         permission-pull-requests: read
     - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
@@ -83,6 +106,7 @@ runs:
       env:
         CODEX_ACCESS_TOKEN: ${{ inputs.codex-token }}
         ORG_READ_TOKEN: ${{ steps.org-read.outputs.token }}
+        ORG_READ_REPOS: ${{ steps.scope.outputs.repositories }}
         CHACK_DISABLE_CODEX_NATIVE_WEB: '1'
         CHACK_CODEX_EXEC_TIMEOUT_SECONDS: '1200'
         REVIEW_TRUSTED_HEAD: ${{ inputs.trusted-head }}
