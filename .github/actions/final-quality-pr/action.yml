@@ -41,11 +41,23 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Identify this reviewer's App
+      # A carried authorization (trusted-head) counts only when this App started the run.
+      if: inputs.phase == 'review' && inputs.trusted-head != ''
+      id: identity
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ inputs.app-client-id }}
+        private-key: ${{ inputs.app-private-key }}
+        owner: ${{ github.repository_owner }}
+        repositories: ${{ github.event.repository.name }}
+        permission-metadata: read
     - name: Gather live evidence
       if: inputs.phase == 'review'
       id: snapshot
       shell: bash
       env:
+        REVIEWER_APP: ${{ steps.identity.outputs.app-slug }}
         GH_TOKEN: ${{ inputs.github-token }}
         REVIEW_PR: ${{ inputs.pr }}
         REVIEW_TRUSTED_HEAD: ${{ inputs.trusted-head }}
@@ -123,6 +135,7 @@ runs:
         permission-contents: write
         permission-pull-requests: write
         permission-workflows: write
+        permission-actions: write
     - name: Mint the sweep App token
       if: inputs.phase == 'sweep'
       id: sweep-app
@@ -148,6 +161,7 @@ runs:
         REVIEW_PR: ${{ inputs.pr }}
         REVIEW_TRUSTED_HEAD: ${{ inputs.trusted-head }}
         REVIEW_DECISION: ${{ inputs.decision }}
+        REVIEWER_APP: ${{ steps.app.outputs.app-slug }}
         REVIEW_APPLY: ${{ inputs.apply }}
         REVIEW_ATTEMPT: ${{ inputs.attempt }}
       run: python3 "$GITHUB_ACTION_PATH/review.py" publish

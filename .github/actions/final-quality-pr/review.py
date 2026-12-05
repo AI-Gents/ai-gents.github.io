@@ -96,6 +96,7 @@ query($owner: String!, $repo: String!, $number: Int!, $after: String) {
     pullRequest(number: $number) {
       headRefOid
       mergeable
+      latestOpinionatedReviews(first: 100) { pageInfo { hasNextPage } nodes { state body } }
       latestReviews(first: 100) { pageInfo { hasNextPage } nodes { state body } }
       commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
@@ -179,11 +180,14 @@ def pr_state(repo, number):
     reviewer = f"/{repo}/actions/workflows/{own_workflow()}"
     status["checks"] = [row for row in rows if row.get("workflow") != reviewer]
     status["mergeable"] = data["mergeable"]
-    if data["latestReviews"]["pageInfo"]["hasNextPage"]:
+    if any(data[key]["pageInfo"]["hasNextPage"] for key in ("latestOpinionatedReviews", "latestReviews")):
         # An unread change request could be merged over; refuse rather than judge a partial list.
         raise RuntimeError("The PR has more than 100 reviewers' latest reviews; review it by hand.")
+    # Each reviewer's standing approval or change request (a later comment does not withdraw it), then
+    # their newer comment-only reviews.
     status["reviews"] = [{"state": row["state"], "body": (row["body"] or "")[:800]}
-                         for row in data["latestReviews"]["nodes"] if row["state"] != "PENDING"]
+                         for row in data["latestOpinionatedReviews"]["nodes"]
+                         + [row for row in data["latestReviews"]["nodes"] if row["state"] == "COMMENTED"]]
     return pr, status
 
 
@@ -297,9 +301,13 @@ def dispatch_trusted(repo, head):
     """A person with write access started this review, or a re-review of the same head they authorized."""
     if os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
         return False
-    # Only writers and this reviewer can dispatch, so the carried head cannot widen trust; a new
-    # head never matches it and needs a new human dispatch.
-    return os.environ.get("REVIEW_TRUSTED_HEAD") == head or can_write(repo, os.environ.get("GITHUB_ACTOR", ""))
+    actor, app = os.environ.get("GITHUB_ACTOR", ""), os.environ.get("REVIEWER_APP", "")
+    # The carried head is honoured only from this reviewer's own App, which sets it only after verifying a
+    # maintainer's dispatch; any other bot or App with Actions write could otherwise forge it. A new head never
+    # matches it and needs a new human dispatch.
+    if app and actor == f"{app}[bot]" and os.environ.get("REVIEW_TRUSTED_HEAD") == head:
+        return True
+    return can_write(repo, actor)
 
 
 def merge_trusted(repo, pr):
@@ -742,7 +750,7 @@ def decide(saved, model=run_model):
 # ---------------------------------------------------------------- publication
 
 
-def requeue(repo, number, head=None):
+def requeue(repo, number, head, token):
     """Start a fresh review of the same PR (the PR or main changed, or GitHub refused the merge)."""
     workflow = own_workflow()
     attempt = int(os.environ.get("REVIEW_ATTEMPT") or 0)
@@ -753,8 +761,9 @@ def requeue(repo, number, head=None):
     if head and dispatch_trusted(repo, head):
         inputs["trusted_head"] = head  # keep a maintainer's authorization for this head only
     branch = gh("api", f"repos/{repo}")["default_branch"]
+    # Dispatched as this reviewer's App, so the new run can tell its carried authorization from a forged one.
     gh("api", "--method", "POST", f"repos/{repo}/actions/workflows/{workflow}/dispatches",
-       payload={"ref": branch, "inputs": inputs})
+       payload={"ref": branch, "inputs": inputs}, token=token)
 
 
 def close_pr(repo, number, reason, head, token):
@@ -798,7 +807,7 @@ def publish(repo, number, entry, apply):
         return
     if fingerprint(repo, pr, status) != entry["state"]:
         summary("Main, checks, reviews or the description changed after the review; reviewing again.")
-        requeue(repo, number, entry["head"])
+        requeue(repo, number, entry["head"], token)
         return
     api = endpoint(repo, number)
     if action == "close":
@@ -826,7 +835,7 @@ def publish(repo, number, entry, apply):
                                    "a PR that changes workflow files.") from exc
             if re.search(r"HTTP 40[59]", exc.output):
                 summary("GitHub refused the merge (base moved or head changed); reviewing again.")
-                requeue(repo, number, entry["head"])
+                requeue(repo, number, entry["head"], token)
                 return
             raise
         if not response.get("merged"):

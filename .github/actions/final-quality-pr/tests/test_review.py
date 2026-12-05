@@ -105,7 +105,7 @@ def test_every_check_page_is_read(monkeypatch, pull_request):
         later = any(str(arg).startswith("after=") for arg in args)
         nodes = [node(100 + n) for n in range(30)] + [node(130, "FAILURE")] if later else [node(n) for n in range(100)]
         return {"data": {"repository": {"pullRequest": {
-            "headRefOid": pull_request["head"]["sha"], "mergeable": "MERGEABLE", "latestReviews": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+            "headRefOid": pull_request["head"]["sha"], "mergeable": "MERGEABLE", "latestReviews": {"pageInfo": {"hasNextPage": False}, "nodes": []}, "latestOpinionatedReviews": {"pageInfo": {"hasNextPage": False}, "nodes": []},
             "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
                 "pageInfo": {"hasNextPage": not later, "endCursor": "c1"}, "nodes": nodes}}}}]}}}}}
 
@@ -250,7 +250,7 @@ def test_reviewer_ignores_its_own_jobs_when_waiting_for_checks(monkeypatch, pull
     monkeypatch.setenv("GITHUB_WORKFLOW_REF", "org/repo/.github/workflows/pr-review.yml@refs/heads/main")
     graph = {"data": {"repository": {"pullRequest": {
         "headRefOid": pull_request["head"]["sha"], "mergeable": "MERGEABLE",
-        "latestReviews": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+        "latestReviews": {"pageInfo": {"hasNextPage": False}, "nodes": []}, "latestOpinionatedReviews": {"pageInfo": {"hasNextPage": False}, "nodes": []},
         "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
             "pageInfo": {"hasNextPage": False},
             "nodes": [
@@ -811,6 +811,7 @@ def test_refused_merge_starts_a_fresh_review(monkeypatch, github_env, pull_reque
     review.publish("org/repo", "1", entry(pull_request, "merge"), True)
 
     dispatch = github.calls[-1]
+    assert dispatch["token"] == "app-token"  # dispatched as the reviewer's App
     assert dispatch["args"][-1] == "repos/org/repo/actions/workflows/pr-review.yml/dispatches"
     assert dispatch["payload"] == {"ref": "main", "inputs": {"pr": "1", "apply": "true", "attempt": "2"}}
 
@@ -830,8 +831,17 @@ def test_a_maintainers_authorization_survives_a_refused_merge_for_the_same_head_
 
     # The re-review is started by the reviewer itself, not by the maintainer.
     inputs = github.calls[-1]["payload"]["inputs"]
-    monkeypatch.setenv("GITHUB_ACTOR", "final-quality-pr[bot]")
+    monkeypatch.setenv("REVIEWER_APP", "final-quality-pr")
     monkeypatch.setenv("REVIEW_TRUSTED_HEAD", inputs["trusted_head"])
+    # Another bot or App with Actions write can dispatch the same inputs; only this reviewer's App is believed.
+    for forger in ("other-ci[bot]", "github-actions[bot]", "final-quality-pr"):
+        monkeypatch.setenv("GITHUB_ACTOR", forger)
+        assert "no write access" in review.decision_rules(pull_request, status, "org/repo", "1", "Fix")["merge"]
+    monkeypatch.setenv("REVIEWER_APP", "")
+    monkeypatch.setenv("GITHUB_ACTOR", "[bot]")
+    assert "no write access" in review.decision_rules(pull_request, status, "org/repo", "1", "Fix")["merge"]
+    monkeypatch.setenv("REVIEWER_APP", "final-quality-pr")
+    monkeypatch.setenv("GITHUB_ACTOR", "final-quality-pr[bot]")
     assert review.decision_rules(pull_request, status, "org/repo", "1", "Fix") == {
         "repair": "the branch lives in a fork"}
     pull_request["head"]["sha"] = "f" * 40  # the author pushed: the maintainer has not seen this head
@@ -1051,7 +1061,8 @@ def test_every_change_request_is_shown_and_too_many_reviews_fail(monkeypatch, pu
     def graph(*args):
         return {"data": {"repository": {"pullRequest": {
             "headRefOid": pull_request["head"]["sha"], "mergeable": "MERGEABLE",
-            "latestReviews": {"pageInfo": {"hasNextPage": more["value"]}, "nodes": reviews},
+            "latestReviews": {"pageInfo": {"hasNextPage": False}, "nodes": reviews},
+            "latestOpinionatedReviews": {"pageInfo": {"hasNextPage": more["value"]}, "nodes": reviews},
             "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
                 "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}]}}}}}
 
@@ -1075,3 +1086,21 @@ def test_a_path_cannot_choose_another_ref(monkeypatch):
 
     [url] = [c["args"][1] for c in github.calls if "contents/" in c["args"][1]]
     assert url == "repos/org/backend/contents/app.py%3Fref%3Dunreviewed"
+
+
+def test_a_later_comment_does_not_hide_a_change_request(monkeypatch, pull_request):
+    def graph(*args):
+        empty = {"pageInfo": {"hasNextPage": False}, "nodes": []}
+        return {"data": {"repository": {"pullRequest": {
+            "headRefOid": pull_request["head"]["sha"], "mergeable": "MERGEABLE",
+            # GitHub keeps the reviewer's change request standing although their newest review is a comment.
+            "latestOpinionatedReviews": {**empty, "nodes": [{"state": "CHANGES_REQUESTED", "body": "Handle empty input."}]},
+            "latestReviews": {**empty, "nodes": [{"state": "COMMENTED", "body": "Also a nit."}]},
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}}}]}}}}}
+
+    monkeypatch.setattr(review, "gh", FakeGitHub({"graphql": graph, "pulls/1": pull_request}))
+    _, status = review.pr_state("org/repo", "1")
+
+    assert review.shown_reviews(status["reviews"]) == [
+        {"state": "CHANGES_REQUESTED", "body": "Handle empty input."}, {"state": "COMMENTED", "body": "Also a nit."}]
