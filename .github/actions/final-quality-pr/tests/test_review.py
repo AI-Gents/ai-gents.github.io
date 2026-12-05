@@ -615,8 +615,31 @@ def test_snapshot_waits_for_the_first_check_and_only_a_dispatched_review_judges_
     assert "merge" in saved["blocked"] and saved["state"] == review.fingerprint("org/repo", pull_request, status)
 
 
+@pytest.mark.parametrize("replace", ["Actions job rerun", "other app's check run", "status context"])
+def test_a_check_replaced_with_the_same_result_changes_what_was_judged(pull_request, status, replace):
+    nodes = [
+        {"__typename": "CheckRun", "databaseId": 1, "name": "tests", "status": "COMPLETED", "conclusion": "FAILURE",
+         "startedAt": "2026-01-01T00:00:00Z", "checkSuite": {"updatedAt": "2026-01-01T00:01:00Z",
+                                                             "app": {"slug": "github-actions"}}},
+        {"__typename": "CheckRun", "databaseId": 2, "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE",
+         "startedAt": "2026-01-01T00:00:00Z", "checkSuite": {"updatedAt": "2026-01-01T00:01:00Z",
+                                                             "app": {"slug": "other-ci"}}},
+        {"__typename": "StatusContext", "context": "deploy", "state": "FAILURE", "createdAt": "2026-01-01T00:00:00Z"},
+    ]
+    status["checks"] = [review.check_row(node) for node in nodes]
+    before = review.fingerprint("org/repo", pull_request, status)
+    index = ["Actions job rerun", "other app's check run", "status context"].index(replace)
+    later = dict(nodes[index], createdAt="2026-01-02T00:00:00Z", startedAt="2026-01-02T00:00:00Z")
+    if "databaseId" in later:
+        later["databaseId"] += 100
+    nodes[index] = later
+    status["checks"] = [review.check_row(node) for node in nodes]
+
+    assert review.fingerprint("org/repo", pull_request, status) != before
+
+
 @pytest.mark.parametrize("change", ["main", "body", "review", "check removed", "comment", "inline comment",
-                                    "comment edited", "author lost write access", "check rerun with the same result"])
+                                    "comment edited", "author lost write access"])
 def test_anything_judged_that_changed_during_the_review_starts_a_new_review(
         monkeypatch, github_env, pull_request, status, writers, thread, change):
     reviewed = entry(pull_request, "merge", status=status)
@@ -630,8 +653,6 @@ def test_anything_judged_that_changed_during_the_review_starts_a_new_review(
         thread["comments" if change == "comment" else "inline"].append({"id": 8, "updated_at": "2026-01-02T00:00:00Z", "user": {"login": "maintainer"}, "body": "One more."})
     elif change == "comment edited":
         thread["comments"][0] = dict(thread["comments"][0], updated_at="2026-01-02T00:00:00Z", body="Wrong table.")
-    elif change == "check rerun with the same result":
-        status["checks"] = [dict(row, job=99, since="2026-01-02T00:00:00Z") for row in status["checks"]]
     elif change == "review":
         status["reviews"] = [{"state": "CHANGES_REQUESTED", "body": "Wrong table."}]
     else:
@@ -799,11 +820,12 @@ def test_sweep_starts_reviews_only_for_idle_undecided_prs(monkeypatch, github_en
                                                        {"full_name": "org/b", "archived": False}]},
         "org/b/actions/workflows/pr-review.yml": review.GitHubError("workflow", "HTTP 404"),
         "org/a/actions/workflows/pr-review.yml": {"id": 77},
-        "org/a/pulls": [pr(1), pr(2, draft=True), pr(3, updated=fresh), pr(4), pr(5)],
+        "org/a/pulls": [pr(1), pr(2, draft=True), pr(3, updated=fresh), pr(4), pr(5), pr(6)],
         "status=in_progress": {"workflow_runs": [{"id": 70, "display_title": "Final quality review 4",
                                                   "created_at": fresh}]},
         "status=queued": {"workflow_runs": [{"id": 71, "display_title": "Final quality review 5", "created_at": old}]},
-        "runs/71/cancel": {},
+        "status=requested": {"workflow_runs": [{"id": 72, "display_title": "Final quality review 6", "created_at": old}]},
+        "runs/71/cancel": {}, "runs/72/cancel": {},
         "status=": {"workflow_runs": []},
         "dispatches": {},
     })
@@ -812,9 +834,10 @@ def test_sweep_starts_reviews_only_for_idle_undecided_prs(monkeypatch, github_en
     review.sweep("app-token")
 
     started = [call["payload"]["inputs"]["pr"] for call in github.calls if call["payload"]]
-    assert started == ["1", "5"]  # 5's queued run is hours old: cancelled and replaced
-    assert any(call["args"][-1] == "repos/org/a/actions/runs/71/cancel" for call in github.calls)
-    assert "Started 2 review(s) across 2 repositories." in github_env.read_text()
+    assert started == ["1", "5", "6"]  # 5's queued and 6's requested runs are hours old: cancelled and replaced
+    assert {call["args"][-1] for call in github.calls} >= {"repos/org/a/actions/runs/71/cancel",
+                                                          "repos/org/a/actions/runs/72/cancel"}
+    assert "Started 3 review(s) across 2 repositories." in github_env.read_text()
 
 
 def test_organization_tools_read_companion_repositories_with_the_read_token(monkeypatch):

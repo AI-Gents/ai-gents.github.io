@@ -141,7 +141,7 @@ def check_row(node):
     else:
         suite = node.get("checkSuite") or {}
         done = node["status"] == "COMPLETED"
-        row = {"name": node["name"], "done": done,
+        row = {"name": node["name"], "done": done, "id": node["databaseId"],
                "state": (node["conclusion"] or "FAILURE") if done else node["status"],
                "job": node["databaseId"] if (suite.get("app") or {}).get("slug") == "github-actions" else None,
                "workflow": ((suite.get("workflowRun") or {}).get("workflow") or {}).get("name"),
@@ -149,7 +149,7 @@ def check_row(node):
                "since": max(filter(None, (node.get("startedAt"), suite.get("updatedAt"))), default=None)}
     if not row["done"] and row["since"] and iso_age(row["since"]) > STALE_CHECK_SECONDS:
         row.update(done=True, state="STALE", job=None)  # never rerun or read logs of a stuck job
-    del row["since"]
+    # ``id`` and ``since`` identify this run of the check, so a same-result replacement is new evidence.
     return row
 
 
@@ -308,7 +308,7 @@ def fingerprint(repo, pr, status, context=None):
         "main": pr["base"]["sha"], "mergeable": status["mergeable"],
         "discussion": [[row.get("id"), row.get("updated_at")] for row in comments + inline],
         # Each check's run identity and attempt time, so a rerun that ends the same way is new evidence.
-        "checks": sorted(f"{row['name']}: {row['state']} {row.get('job')} {row.get('since')}"
+        "checks": sorted(f"{row['name']}: {row['state']} {row.get('id')} {row.get('since')}"
                          for row in status["checks"]),
         "reviews": status["reviews"]}).encode()).hexdigest()[:16]
 
@@ -801,7 +801,7 @@ def sweep(token):
         if not idle:
             continue
         active = set()
-        for state in ("queued", "in_progress", "waiting", "pending"):
+        for state in ("requested", "queued", "in_progress", "waiting", "pending"):
             for run in listing(f"repos/{repo}/actions/workflows/{workflow['id']}/runs?status={state}", token,
                                key="workflow_runs"):
                 numbers = set(re.findall(r"\b(\d+)\b", run["display_title"]))
