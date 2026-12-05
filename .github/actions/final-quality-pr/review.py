@@ -5,6 +5,7 @@ A run that cannot evaluate yet (checks still running, flaky check rerun, draft) 
 cleanly; the next check completion, push or hourly sweep starts the review again.
 """
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -28,7 +29,7 @@ DECISION_ATTEMPTS = 2
 CACHE_BREAKPOINT = "<!-- CHACK_PROMPT_CACHE_BREAKPOINT -->"
 ACTIONS = ("merge", "repair", "close")
 PASSING = {"SUCCESS", "NEUTRAL", "SKIPPED"}
-TRUSTED_AUTHORS = {"OWNER", "MEMBER", "COLLABORATOR"}
+WRITERS = {"admin", "maintain", "write"}
 SHA = re.compile(r"[0-9a-f]{40}")
 SCHEMA = {
     "type": "object",
@@ -212,6 +213,26 @@ def failure_logs(repo, status):
     return logs
 
 
+def can_write(repo, login):
+    """Whether a person (never a bot) has write access to the repository."""
+    if not login or login.endswith("[bot]"):
+        return False
+    try:
+        return gh("api", f"repos/{repo}/collaborators/{login}/permission")["permission"] in WRITERS
+    except GitHubError as exc:
+        if "HTTP 404" in exc.output:  # not a collaborator
+            return False
+        raise
+
+
+def fingerprint(pr, status):
+    """Everything a decision was judged on that can change without a new head commit."""
+    return hashlib.sha256(compact({
+        "title": pr["title"], "body": pr["body"] or "", "draft": pr["draft"], "base": pr["base"]["ref"],
+        "main": pr["base"]["sha"], "checks": sorted(f"{row['name']}: {row['state']}" for row in status["checks"]),
+        "reviews": status["reviews"]}).encode()).hexdigest()[:16]
+
+
 def decision_rules(pr, status, repo, number, head_commit_message):
     """Which actions the evidence permits, with the reason for each exclusion."""
     blocked = {}
@@ -222,10 +243,9 @@ def decision_rules(pr, status, repo, number, head_commit_message):
         blocked["merge"] = "the branch conflicts with main"
     elif not status["checks"]:
         blocked["merge"] = "no check ran on this head; a new commit (a repair) runs them"
-    maintainer_started = (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-                          and not os.environ.get("GITHUB_ACTOR", "[bot]").endswith("[bot]"))
-    trusted = pr.get("author_association") in TRUSTED_AUTHORS or maintainer_started
-    if "merge" not in blocked and not trusted:
+    actor = os.environ.get("GITHUB_ACTOR", "")
+    maintainer_started = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and can_write(repo, actor)
+    if "merge" not in blocked and not (can_write(repo, (pr.get("user") or {}).get("login", "")) or maintainer_started):
         blocked["merge"] = ("the author has no write access; a maintainer can start a review "
                             "from the Actions tab to allow merging")
     head_repo = pr["head"]["repo"]
@@ -313,7 +333,7 @@ def snapshot(repo, number):
                            if row["number"] != int(number)],
     }
     # Keep PR text intact as JSON data without giving it native prompt delimiters.
-    return {"head": head, "base": merge_base, "main": pr["base"]["sha"], "blocked": blocked,
+    return {"head": head, "base": merge_base, "state": fingerprint(pr, status), "blocked": blocked,
             "evidence": compact(evidence).replace("<", "\\u003c")}
 
 
@@ -515,31 +535,15 @@ def decide(saved, model=run_model):
 
 
 def requeue(repo, number):
-    """Start a fresh review of the same PR (used when GitHub refused the merge)."""
+    """Start a fresh review of the same PR (the PR or main changed, or GitHub refused the merge)."""
     workflow = os.environ.get("GITHUB_WORKFLOW_REF", "").split("@")[0].rsplit("/", 1)[-1] or "pr-review.yml"
     attempt = int(os.environ.get("REVIEW_ATTEMPT") or 0)
     if attempt >= 3:
-        raise RuntimeError("GitHub refused the merge three times in a row.")
+        summary("Three reviews in a row were overtaken by changes; the hourly sweep reviews this PR again.")
+        return
     branch = gh("api", f"repos/{repo}")["default_branch"]
     gh("api", "--method", "POST", f"repos/{repo}/actions/workflows/{workflow}/dispatches",
        payload={"ref": branch, "inputs": {"pr": str(number), "apply": "true", "attempt": str(attempt + 1)}})
-
-
-def main_changed_reviewed_files(repo, number, reviewed, current):
-    """Whether main moved since the review in a file this PR changes (the merge would combine unreviewed code)."""
-    if reviewed == current:
-        return False
-    moved = gh("api", f"repos/{repo}/compare/{reviewed}...{current}?per_page=100")
-    if moved.get("status") != "ahead" or len(moved.get("files") or []) >= 300:
-        return True  # main was rewritten or the file list is truncated: review again
-    touched = set()
-    for page in range(1, 31):
-        rows = gh("api", f"{endpoint(repo, number)}/files?per_page=100&page={page}")
-        touched |= {name for row in rows for name in (row["filename"], row.get("previous_filename")) if name}
-        if len(rows) < 100:
-            break
-    changed = {name for row in moved["files"] for name in (row["filename"], row.get("previous_filename")) if name}
-    return bool(changed & touched)
 
 
 def close_pr(repo, number, reason, token):
@@ -568,6 +572,10 @@ def publish(repo, number, entry, apply):
     if pr["draft"] or pr["base"]["ref"] != pr["base"]["repo"]["default_branch"]:
         summary("Nothing applied: the PR became a draft or was retargeted during the review.")
         return
+    if fingerprint(pr, status) != entry["state"]:
+        summary("Main, checks, reviews or the description changed after the review; reviewing again.")
+        requeue(repo, number)
+        return
     api = endpoint(repo, number)
     if action == "close":
         close_pr(repo, number, reason, token)
@@ -582,14 +590,6 @@ def publish(repo, number, entry, apply):
         summary(f"Repair {commit['oid']} committed; checks and a new review run on it.")
         return
     else:
-        if failed_checks(status) or pending_checks(status):
-            summary("Checks changed after the review; reviewing again.")
-            requeue(repo, number)
-            return
-        if main_changed_reviewed_files(repo, number, entry["main"], pr["base"]["sha"]):
-            summary("Main changed files this PR touches after the review; reviewing again.")
-            requeue(repo, number)
-            return
         try:
             response = gh("api", "--method", "PUT", f"{api}/merge", "-f", f"sha={entry['head']}",
                           "-f", "merge_method=squash", "-f", f"commit_title={pr['title'][:200]} (#{number})",
@@ -689,7 +689,7 @@ def main():
         return
     if mode == "review":
         saved = json.loads(state_file.read_text())
-        action_output("decision", compact({"head": saved["head"], "main": saved["main"],
+        action_output("decision", compact({"head": saved["head"], "state": saved["state"],
                                            "decision": decide(saved)}))
         return
     number = resolve_pr(repo) if mode == "snapshot" else os.environ.get("REVIEW_PR", "")

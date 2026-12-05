@@ -27,7 +27,7 @@ def check(name, state="SUCCESS", done=True, job=None, workflow="PR validation"):
 @pytest.fixture
 def pull_request():
     return {
-        "number": 1, "state": "open", "author_association": "MEMBER", "draft": False, "merged": False, "title": "Fix the parser", "body": "Why.",
+        "number": 1, "state": "open", "user": {"login": "dev"}, "draft": False, "merged": False, "title": "Fix the parser", "body": "Why.",
         "updated_at": "2026-01-01T00:00:00Z",
         "head": {"sha": "a" * 40, "ref": "fix", "repo": {"full_name": "org/repo"}},
         "base": {"sha": "b" * 40, "ref": "main", "repo": {"default_branch": "main"}},
@@ -48,8 +48,17 @@ def github_env(monkeypatch, tmp_path):
     return summary
 
 
-def entry(pull_request, action, edits=()):
-    return {"head": pull_request["head"]["sha"], "main": pull_request["base"]["sha"],
+@pytest.fixture(autouse=True)
+def writers(monkeypatch):
+    """People with write access; everyone else (bots included) has none."""
+    people = {"dev", "maintainer"}
+    monkeypatch.setattr(review, "can_write", lambda _repo, login: login in people)
+    return people
+
+
+def entry(pull_request, action, edits=(), status=None):
+    status = status or {"checks": [check("PR validation")], "mergeable": "MERGEABLE", "reviews": []}
+    return {"head": pull_request["head"]["sha"], "state": review.fingerprint(pull_request, status),
             "decision": {"action": action, "reason": "Verified in parser.py.", "edits": list(edits)}}
 
 
@@ -196,7 +205,7 @@ def test_a_head_that_never_ran_checks_cannot_be_merged(pull_request, status):
 
 def test_outside_authors_cannot_get_a_merge_unless_a_maintainer_starts_the_review(monkeypatch, pull_request, status):
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_target")
-    pull_request["author_association"] = "CONTRIBUTOR"
+    pull_request["user"]["login"] = "outsider"
     assert "no write access" in review.decision_rules(pull_request, status, "org/repo", "1", "Fix")["merge"]
     monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
     monkeypatch.setenv("GITHUB_ACTOR", "final-quality-pr[bot]")  # the hourly sweep is not a maintainer
@@ -330,26 +339,45 @@ def test_snapshot_waits_for_the_first_check_and_only_a_dispatched_review_judges_
 
     saved = review.snapshot("org/repo", "1")
 
-    assert "merge" in saved["blocked"] and saved["main"] == "b" * 40
+    assert "merge" in saved["blocked"] and saved["state"] == review.fingerprint(pull_request, status)
 
 
-@pytest.mark.parametrize("main_files, merges", [(["docs/other.md"], True), (["parser.py"], False)])
-def test_merge_reviews_again_when_main_changed_a_file_of_the_pr(
-        monkeypatch, github_env, pull_request, status, main_files, merges):
-    reviewed = entry(pull_request, "merge")
-    pull_request["base"]["sha"] = "c" * 40
+@pytest.mark.parametrize("change", ["main", "body", "review", "check removed"])
+def test_anything_judged_that_changed_during_the_review_starts_a_new_review(
+        monkeypatch, github_env, pull_request, status, change):
+    reviewed = entry(pull_request, "merge", status=status)
+    if change == "main":
+        pull_request["base"]["sha"] = "c" * 40
+    elif change == "body":
+        pull_request["body"] = "Why, edited."
+    elif change == "review":
+        status["reviews"] = [{"state": "CHANGES_REQUESTED", "body": "Wrong table."}]
+    else:
+        status["checks"] = []
     monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
-    github = FakeGitHub({
-        f"compare/{'b' * 40}...{'c' * 40}": {"status": "ahead", "files": [{"filename": name} for name in main_files]},
-        "pulls/1/files": [{"filename": "parser.py"}],
-        "pulls/1/merge": {"merged": True}, "dispatches": {}, "repos/org/repo/actions": {},
-        "pulls/1": {"state": "closed", "merged": True}, "repos/org/repo": {"default_branch": "main"}})
+    github = FakeGitHub({"dispatches": {}, "repos/org/repo": {"default_branch": "main"}})
     monkeypatch.setattr(review, "gh", github)
 
     review.publish("org/repo", "1", reviewed, True)
 
-    assert any("repos/org/repo/pulls/1/merge" in call["args"] for call in github.calls) is merges
-    assert ("reviewing again" in github_env.read_text()) is not merges
+    assert not any("pulls/1/merge" in " ".join(call["args"]) for call in github.calls)
+    assert github.calls[-1]["payload"]["inputs"]["attempt"] == "1"
+    assert "reviewing again" in github_env.read_text()
+
+
+def test_write_access_comes_from_the_repository_permission_not_the_association(monkeypatch):
+    monkeypatch.undo()  # drop the autouse stub; exercise the real permission lookup
+    monkeypatch.setattr(review, "gh", FakeGitHub({
+        "collaborators/dev/": {"permission": "write"}, "collaborators/triager/": {"permission": "triage"},
+        "collaborators/gone/": review.GitHubError("gh", "HTTP 404")}))
+
+    assert review.can_write("org/repo", "dev")
+    assert not review.can_write("org/repo", "triager")
+    assert not review.can_write("org/repo", "gone")
+    review.gh.routes["collaborators/flaky/"] = review.GitHubError("gh", "HTTP 403: Resource not accessible")
+    with pytest.raises(review.GitHubError):
+        review.can_write("org/repo", "flaky")  # an unreadable permission fails loudly, never silently blocks
+    assert not review.can_write("org/repo", "final-quality-pr[bot]")
 
 
 def test_draft_or_retargeted_pr_is_left_alone(monkeypatch, github_env, pull_request, status):
