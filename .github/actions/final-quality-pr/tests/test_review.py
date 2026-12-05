@@ -377,7 +377,7 @@ def test_snapshot_waits_for_the_first_check_and_only_a_dispatched_review_judges_
     assert "merge" in saved["blocked"] and saved["state"] == review.fingerprint(pull_request, status)
 
 
-@pytest.mark.parametrize("change", ["main", "body", "review", "check removed"])
+@pytest.mark.parametrize("change", ["main", "body", "review", "check removed", "comment", "inline comment"])
 def test_anything_judged_that_changed_during_the_review_starts_a_new_review(
         monkeypatch, github_env, pull_request, status, change):
     reviewed = entry(pull_request, "merge", status=status)
@@ -385,6 +385,8 @@ def test_anything_judged_that_changed_during_the_review_starts_a_new_review(
         pull_request["base"]["sha"] = "c" * 40
     elif change == "body":
         pull_request["body"] = "Why, edited."
+    elif change in ("comment", "inline comment"):
+        pull_request["comments" if change == "comment" else "review_comments"] = 1
     elif change == "review":
         status["reviews"] = [{"state": "CHANGES_REQUESTED", "body": "Wrong table."}]
     else:

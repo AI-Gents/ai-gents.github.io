@@ -242,7 +242,8 @@ def fingerprint(pr, status):
     """Everything a decision was judged on that can change without a new head commit."""
     return hashlib.sha256(compact({
         "title": pr["title"], "body": pr["body"] or "", "draft": pr["draft"], "base": pr["base"]["ref"],
-        "main": pr["base"]["sha"], "mergeable": status["mergeable"], "checks": sorted(f"{row['name']}: {row['state']}" for row in status["checks"]),
+        "main": pr["base"]["sha"], "mergeable": status["mergeable"],
+        "discussion": [pr.get("comments", 0), pr.get("review_comments", 0)], "checks": sorted(f"{row['name']}: {row['state']}" for row in status["checks"]),
         "reviews": status["reviews"]}).encode()).hexdigest()[:16]
 
 
