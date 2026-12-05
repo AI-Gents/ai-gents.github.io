@@ -911,6 +911,94 @@ def test_repair_commits_ordered_edits_on_the_reviewed_head(monkeypatch, github_e
     assert github.calls[-1]["token"] == "app-token"
 
 
+def unappliable_repair(monkeypatch, pull_request, status, comments):
+    """A repair whose file GitHub serves without content (over 1 MB), so it cannot be committed."""
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    pull_request["comments"] = len(comments)
+    return FakeGitHub({
+        "contents/big.py": {"type": "file", "encoding": "none", "content": ""},
+        "issues/1/comments?": comments,
+        "issues/1/comments": {"id": 9},
+        "pulls/1": pull_request,
+    })
+
+
+def test_a_repair_github_cannot_take_is_posted_as_a_comment_and_the_run_succeeds(
+        monkeypatch, github_env, pull_request, status):
+    edits = [{"path": "big.py", "before": "x = 1", "after": "x = 2  # see ```fenced``` docs, ask @owner"}]
+    github = unappliable_repair(monkeypatch, pull_request, status, [])
+    monkeypatch.setattr(review, "gh", github)
+
+    review.publish("org/repo", "1", entry(pull_request, "repair", edits), True)
+
+    [posted] = [call for call in github.calls if call["payload"] is not None]
+    assert posted["args"] == ("api", "--method", "POST", "repos/org/repo/issues/1/comments")
+    assert posted["token"] == "app-token"
+    body = posted["payload"]["body"]
+    assert "big.py is not a regular text file" in body and "Reason: Verified in parser.py." in body
+    assert "````\nx = 2  # see ```fenced``` docs" in body  # a longer fence keeps the quoted backticks intact
+    assert "@owner" not in body  # no one is pinged by quoted text
+    assert not any("graphql" in call["args"] for call in github.calls)
+    assert "posted on the PR instead" in github_env.read_text()
+
+
+def test_a_retried_unapplied_repair_does_not_repeat_its_comment(monkeypatch, github_env, pull_request, status):
+    edits = [{"path": "big.py", "before": "x = 1", "after": "x = 2"}]
+    first = unappliable_repair(monkeypatch, pull_request, status, [])
+    monkeypatch.setattr(review, "gh", first)
+    review.publish("org/repo", "1", entry(pull_request, "repair", edits), True)
+    [posted] = [call for call in first.calls if call["payload"] is not None]
+
+    again = unappliable_repair(monkeypatch, pull_request, status, [{"body": posted["payload"]["body"]}])
+    monkeypatch.setattr(review, "gh", again)
+    review.publish("org/repo", "1", entry(pull_request, "repair", edits), True)
+
+    assert [call for call in again.calls if call["payload"] is not None] == []
+
+
+def test_an_unapplied_repair_that_cannot_be_explained_fails_with_both_causes(
+        monkeypatch, github_env, pull_request, status):
+    edits = [{"path": "big.py", "before": "x = 1", "after": "x = 2"}]
+    github = unappliable_repair(monkeypatch, pull_request, status, [])
+    github.routes["issues/1/comments"] = review.GitHubError("gh api", "HTTP 403: Forbidden")
+    monkeypatch.setattr(review, "gh", github)
+
+    with pytest.raises(RuntimeError) as failure:
+        review.publish("org/repo", "1", entry(pull_request, "repair", edits), True)
+
+    assert "big.py is not a regular text file" in str(failure.value) and "HTTP 403: Forbidden" in str(failure.value)
+
+
+def test_the_unapplied_repair_comment_stays_within_githubs_limit():
+    edits = [{"path": f"f{n}.py", "before": "a" * 7_000, "after": "b" * 7_000} for n in range(8)]
+
+    body = review.unapplied_repair_body("r" * review.MAX_REASON, edits, "too large")
+
+    assert len(body) < 65_536
+    assert "f0.py" in body and "starting with `f2.py`, exceed the comment budget" in body
+
+
+def test_an_exhausted_quota_waits_for_its_reset_before_retrying(monkeypatch):
+    now = 1_000_000
+    answers = [subprocess.CompletedProcess([], 1, "", "gh: API rate limit exceeded for installation (HTTP 403)"),
+               subprocess.CompletedProcess([], 0, json.dumps({"resources": {"core": {"remaining": 0, "reset": now + 100}}}), ""),
+               subprocess.CompletedProcess([], 0, '{"id": 3}', "")]
+    commands, slept = [], []
+    monkeypatch.setattr(review.subprocess, "run", lambda command, **_: commands.append(command) or answers.pop(0))
+    monkeypatch.setattr(review.time, "time", lambda: now)
+    monkeypatch.setattr(review.time, "sleep", slept.append)
+
+    assert review.gh("api", "repos/org/repo/issues/1/comments") == {"id": 3}
+    assert commands[1] == ["gh", "api", "rate_limit"] and slept == [102]
+
+    answers[:] = [subprocess.CompletedProcess([], 1, "", "gh: API rate limit exceeded (HTTP 403)"),
+                  subprocess.CompletedProcess([], 0, json.dumps({"resources": {"core": {"remaining": 0, "reset": now + 7200}}}), ""),
+                  subprocess.CompletedProcess([], 0, "{}", "")]
+    slept.clear()
+    review.gh("api", "x")
+    assert slept == [review.RATE_LIMIT_MAX_WAIT]  # never longer than the publish job can wait
+
+
 @pytest.mark.parametrize("path", [".github/workflows/ci.yml", "AGENTS.md", "docs/CODEOWNERS", "../x", ".git/config"])
 def test_repairs_never_touch_workflows_policy_or_git_paths(path):
     with pytest.raises(ValueError):

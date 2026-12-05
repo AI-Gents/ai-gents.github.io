@@ -38,6 +38,8 @@ COMMAND_SECONDS = 600  # one command
 COMMAND_BUDGET_SECONDS = 900  # all commands of one review
 SANDBOX_ROOT = "/srv/pr-sandbox"
 DECISION_ATTEMPTS = 2
+RATE_LIMIT_MAX_WAIT = 150  # three waits still fit the 10-minute publish job
+MAX_UNAPPLIED_REPAIR = 30_000  # proposed edits quoted in the comment when a repair cannot be committed
 CACHE_BREAKPOINT = "<!-- CHACK_PROMPT_CACHE_BREAKPOINT -->"
 ACTIONS = ("merge", "repair", "close")
 PASSING = {"SUCCESS", "NEUTRAL", "SKIPPED"}
@@ -82,8 +84,24 @@ def gh(*args, token=None, payload=None, attempts=4):
         transient = re.search(r"HTTP 5\d\d|HTTP 429|rate limit|timed? ?out|connection reset|EOF", output, re.I)
         if not transient or attempt == attempts - 1:
             raise GitHubError(f"gh {args[0]} {args[1] if len(args) > 1 else ''} failed", output)
-        time.sleep(15 * (attempt + 1))
+        delay = 15 * (attempt + 1)
+        if re.search(r"rate limit", output, re.I):
+            delay = max(delay, rate_limit_wait(env, "graphql" if "graphql" in args else "core"))
+        print(f"GitHub answered: {output.strip()[-300:]}; retrying in {delay}s", file=sys.stderr)
+        time.sleep(delay)
     raise AssertionError("unreachable")
+
+
+def rate_limit_wait(env, resource, cap=RATE_LIMIT_MAX_WAIT):
+    """Seconds until the token's exhausted quota resets, capped so the job outlives the wait."""
+    result = subprocess.run(["gh", "api", "rate_limit"], text=True, capture_output=True, env=env, timeout=30)
+    try:
+        quota = json.loads(result.stdout)["resources"][resource]
+    except (ValueError, KeyError, TypeError):
+        return 60  # a secondary limit, or the quota is unreadable: GitHub asks for at least a minute
+    if quota.get("remaining", 1) > 0:
+        return 60
+    return int(min(cap, max(1, quota["reset"] - time.time() + 2)))
 
 
 def compact(data):
@@ -868,6 +886,34 @@ def close_pr(repo, number, reason, head, token):
     return True
 
 
+def unapplied_repair_body(reason, edits, cause):
+    """The repair verdict with its edits quoted, bounded well under GitHub's 65,536-character comment limit."""
+    parts = [f"Final quality review asks for a repair it could not commit automatically ({cause}).\n\n"
+             f"Reason: {reason}\n\nProposed edits:"]
+    used = sum(map(len, parts))
+    for edit in edits:
+        fence = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", edit["before"] + edit["after"])), default=0))
+        block = (f"\n\n`{edit['path']}` replace:\n{fence}\n{edit['before']}\n{fence}\nwith:\n"
+                 f"{fence}\n{edit['after']}\n{fence}")
+        if used + len(block) > MAX_UNAPPLIED_REPAIR:
+            parts.append(f"\n\n(The remaining edits, starting with `{edit['path']}`, exceed the comment budget.)")
+            break
+        parts.append(block)
+        used += len(block)
+    parts.append("\n\nApply the change, or push a fix, to get a new review.")
+    return "".join(parts).replace("@", "@" + chr(0x200b))
+
+
+def post_unapplied_repair(repo, pr, reason, edits, cause, token):
+    number = pr["number"]
+    body = unapplied_repair_body(reason, edits, cause)
+    latest = newest(f"repos/{repo}/issues/{number}/comments", pr.get("comments", 0), count=1)
+    if latest and latest[0]["body"] == body:  # a retried publish does not repeat itself
+        return
+    # Sent on stdin, so a long body never meets the argument-size limit.
+    gh("api", "--method", "POST", f"repos/{repo}/issues/{number}/comments", payload={"body": body}, token=token)
+
+
 def publish(repo, number, entry, apply):
     decision = validate_decision(entry["decision"])
     action, reason = decision["action"], decision["reason"]
@@ -900,10 +946,22 @@ def publish(repo, number, entry, apply):
         try:
             commit = commit_repair(gh, repo, number, pr, decision["edits"], reason, token)
         except (ValueError, GitHubError) as exc:
-            if gh("api", api)["head"]["sha"] != entry["head"]:
+            current = gh("api", api)
+            if current["head"]["sha"] != entry["head"]:
                 summary("Nothing applied: new commits arrived during the review; they get their own review.")
                 return
-            raise RuntimeError(f"The repair could not be committed: {exc} {getattr(exc, 'output', '')[-300:]}") from exc
+            # The verdict stands even when GitHub cannot take the edits (file too large, not a regular
+            # file, a fork branch): leave it on the PR for its author instead of failing the run.
+            cause = " ".join(str(exc).split())[:500]
+            try:
+                post_unapplied_repair(repo, current, reason, decision["edits"], cause, token)
+            except GitHubError as posted:
+                raise RuntimeError(f"The repair could not be committed ({cause}) "
+                                   f"nor explained on the PR ({posted})") from exc
+            summary(f"The repair could not be committed ({cause}); the verdict and proposed edits "
+                    "were posted on the PR instead.")
+            print(f"::warning::Repair not committed: {cause}")
+            return
         summary(f"Repair {commit['oid']} committed; checks and a new review run on it.")
         return
     else:
