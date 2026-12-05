@@ -24,7 +24,8 @@ MAX_DIFF = 110_000
 MAX_DESCRIPTION = 30_000
 MAX_MAIN_FILES = 100
 MAX_LOG = 5_000
-MAX_LOGS = 3
+MAX_LOG_TOTAL = 15_000  # shared by every failed check; each gets at least MIN_LOG
+MIN_LOG = 800
 MAX_REASON = 1_200
 MAX_SOURCE_BYTES = 16_000
 DECISION_ATTEMPTS = 2
@@ -232,8 +233,10 @@ def rerun_flaky(repo, status):
 
 
 def failure_logs(repo, status):
-    logs = []
-    for row in failed_checks(status)[:MAX_LOGS]:
+    """The end of every failed check's log; the tails share MAX_LOG_TOTAL."""
+    logs, failed = [], failed_checks(status)
+    tail = max(MIN_LOG, min(MAX_LOG, MAX_LOG_TOTAL // max(1, len(failed))))
+    for row in failed:
         text = ""
         if row.get("job"):
             try:
@@ -245,7 +248,7 @@ def failure_logs(repo, status):
         # Drop runner timestamps and colour codes so the tail holds the failure itself.
         lines = [re.sub(r"\x1b\[[0-9;]*m", "", re.sub(r"^\S+Z ", "", line)) for line in text.splitlines()]
         lines = [line for line in lines if line.strip() and not line.startswith("##[group]")]
-        logs.append({"check": row["name"], "log_tail": "\n".join(lines)[-MAX_LOG:] or "No log available."})
+        logs.append({"check": row["name"], "log_tail": "\n".join(lines)[-tail:] or "No log available."})
     return logs
 
 
@@ -268,12 +271,20 @@ def merge_trusted(repo, pr):
     return started_by_writer or can_write(repo, (pr.get("user") or {}).get("login", ""))
 
 
+def discussion(repo, pr):
+    """The newest conversation and inline review comments, as the review shows them."""
+    number = pr["number"]
+    return (newest(f"repos/{repo}/issues/{number}/comments", pr.get("comments", 0)),
+            newest(f"repos/{repo}/pulls/{number}/comments", pr.get("review_comments", 0)))
+
+
 def fingerprint(repo, pr, status):
     """Everything a decision was judged on that can change without a new head commit."""
+    comments, inline = discussion(repo, pr)
     return hashlib.sha256(compact({"trusted": merge_trusted(repo, pr),
         "title": pr["title"], "body": pr["body"] or "", "draft": pr["draft"], "base": pr["base"]["ref"],
         "main": pr["base"]["sha"], "mergeable": status["mergeable"],
-        "discussion": [pr.get("comments", 0), pr.get("review_comments", 0)],
+        "discussion": [[row.get("id"), row.get("updated_at")] for row in comments + inline],
         "checks": sorted(f"{row['name']}: {row['state']}" for row in status["checks"]),
         "reviews": status["reviews"]}).encode()).hexdigest()[:16]
 
@@ -378,8 +389,7 @@ def snapshot(repo, number):
         diff = "".join(kept)
 
     api = endpoint(repo, number)
-    comments = newest(f"repos/{repo}/issues/{number}/comments", pr.get("comments", 0))
-    inline = newest(f"{api}/comments", pr.get("review_comments", 0))
+    comments, inline = discussion(repo, pr)
     commits = gh("api", f"{api}/commits?per_page=100")
     related = gh("api", f"repos/{repo}/pulls?state=open&per_page=30")
     blocked = decision_rules(pr, status, repo, number, git("log", "-1", "--format=%B", head))

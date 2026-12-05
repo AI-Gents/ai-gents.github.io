@@ -57,6 +57,14 @@ def writers(monkeypatch):
     return people
 
 
+@pytest.fixture(autouse=True)
+def thread(monkeypatch):
+    """The PR's newest conversation and inline comments, as GitHub lists them."""
+    comments = {"comments": [{"id": 7, "updated_at": "2026-01-01T00:00:00Z", "user": {"login": "maintainer"}, "body": "Looks right."}], "inline": []}
+    monkeypatch.setattr(review, "discussion", lambda _repo, _pr: (comments["comments"], comments["inline"]))
+    return comments
+
+
 def entry(pull_request, action, edits=(), status=None):
     status = status or {"checks": [check("PR validation")], "mergeable": "MERGEABLE", "reviews": []}
     return {"head": pull_request["head"]["sha"], "state": review.fingerprint("org/repo", pull_request, status),
@@ -115,6 +123,18 @@ def test_review_refuses_to_decide_without_the_owner_read_token(monkeypatch):
 
     with pytest.raises(RuntimeError, match="other repositories"):
         review.decide({"head": "a" * 40, "base": "b" * 40, "evidence": "{}", "blocked": {}})
+
+
+def test_every_failed_check_gets_a_log_tail_within_one_budget(monkeypatch, status):
+    status["checks"] = [check(f"job {n}", "FAILURE", job=n) for n in range(1, 41)]
+    log = "\n".join(f"step {n}" for n in range(5000)) + "\nFAILED: the real cause"
+    monkeypatch.setattr(review.subprocess, "run", lambda *a, **k: Mock(stdout=log.encode()))
+
+    logs = review.failure_logs("org/repo", status)
+
+    assert [row["check"] for row in logs] == [f"job {n}" for n in range(1, 41)]
+    assert all(row["log_tail"].endswith("FAILED: the real cause") for row in logs)
+    assert sum(len(row["log_tail"]) for row in logs) <= 40 * review.MIN_LOG
 
 
 def test_reviewer_ignores_its_own_jobs_when_waiting_for_checks(monkeypatch, pull_request):
@@ -551,9 +571,9 @@ def test_snapshot_waits_for_the_first_check_and_only_a_dispatched_review_judges_
 
 
 @pytest.mark.parametrize("change", ["main", "body", "review", "check removed", "comment", "inline comment",
-                                    "author lost write access"])
+                                    "comment edited", "author lost write access"])
 def test_anything_judged_that_changed_during_the_review_starts_a_new_review(
-        monkeypatch, github_env, pull_request, status, writers, change):
+        monkeypatch, github_env, pull_request, status, writers, thread, change):
     reviewed = entry(pull_request, "merge", status=status)
     if change == "main":
         pull_request["base"]["sha"] = "c" * 40
@@ -562,7 +582,9 @@ def test_anything_judged_that_changed_during_the_review_starts_a_new_review(
     elif change == "author lost write access":
         writers.discard("dev")
     elif change in ("comment", "inline comment"):
-        pull_request["comments" if change == "comment" else "review_comments"] = 1
+        thread["comments" if change == "comment" else "inline"].append({"id": 8, "updated_at": "2026-01-02T00:00:00Z", "user": {"login": "maintainer"}, "body": "One more."})
+    elif change == "comment edited":
+        thread["comments"][0] = dict(thread["comments"][0], updated_at="2026-01-02T00:00:00Z", body="Wrong table.")
     elif change == "review":
         status["reviews"] = [{"state": "CHANGES_REQUESTED", "body": "Wrong table."}]
     else:
