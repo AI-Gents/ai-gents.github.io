@@ -1,0 +1,74 @@
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import select_tests  # noqa: E402
+
+RUN_ALL = r"(^|/)(requirements[^/]*\.txt|conftest\.py)$|^\.github/workflows/ci\.yml$"
+
+
+def repo(tmp_path, files):
+    for path, text in files.items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(text)
+    return tmp_path
+
+
+def chosen(root, *changed):
+    return select_tests.select(root, list(changed), ["tests"], RUN_ALL)
+
+
+LAYOUT = {
+    "app/__init__.py": "",
+    "app/core.py": "def f(): return 1\n",
+    "app/service.py": "from app.core import f\n",
+    "app/prompts.py": "from pathlib import Path\nPROMPT = Path(__file__).parent / 'agent_chack.yaml'\n",
+    "app/agent_chack.yaml": "system_prompt: hi\n",
+    "app/templates/__init__.py": "from pathlib import Path\ndef load(): return list(Path(__file__).parent.rglob('*.yaml'))\n",
+    "app/templates/dos/slow.yaml": "id: slow\n",
+    "app/loader.py": "import glob\nFILES = glob.glob('**/*.yaml')\n",
+    "tests/test_core.py": "from app.core import f\n",
+    "tests/test_service.py": "import app.service\n",
+    "tests/test_prompt.py": "from app import prompts\n",
+    "tests/test_templates.py": "from app.templates import load\n",
+    "tests/test_loader.py": "import app.loader\n",
+    "tests/test_docs.py": "README = open('README.md').read()\n",
+    "tests/helpers.py": "from app.core import f\n",
+    "README.md": "docs\n",
+    "docs/guide.md": "guide\n",
+}
+
+
+def test_a_module_change_runs_its_tests_and_those_of_every_module_built_on_it(tmp_path):
+    root = repo(tmp_path, LAYOUT)
+    assert chosen(root, "app/core.py") == ["tests/test_core.py", "tests/test_service.py"]
+
+
+def test_a_prompt_change_runs_only_the_tests_of_the_code_that_loads_it(tmp_path):
+    root = repo(tmp_path, LAYOUT)
+    assert chosen(root, "app/agent_chack.yaml") == ["tests/test_prompt.py"]
+
+
+def test_package_data_reaches_the_tests_of_its_package(tmp_path):
+    root = repo(tmp_path, LAYOUT)
+    assert chosen(root, "app/templates/dos/slow.yaml") == ["tests/test_templates.py"]
+
+
+def test_docs_nothing_reads_run_no_test_and_a_read_doc_runs_its_reader(tmp_path):
+    root = repo(tmp_path, LAYOUT)
+    assert chosen(root, "docs/guide.md") == []
+    assert chosen(root, "README.md") == ["tests/test_docs.py"]
+
+
+def test_deleting_a_module_runs_the_tests_that_imported_it(tmp_path):
+    root = repo(tmp_path, {k: v for k, v in LAYOUT.items() if k != "app/core.py"})
+    assert chosen(root, "app/core.py") == ["tests/test_core.py", "tests/test_service.py"]
+
+
+def test_a_changed_test_runs_itself_and_dependencies_or_configuration_run_everything(tmp_path):
+    root = repo(tmp_path, LAYOUT)
+    assert chosen(root, "tests/test_core.py") == ["tests/test_core.py"]
+    assert chosen(root, "requirements.txt") is None
+    assert chosen(root, "tests/conftest.py") is None
+    assert chosen(root, ".github/workflows/ci.yml") is None
+    assert chosen(root, ".github/workflows/deploy.yml") == []

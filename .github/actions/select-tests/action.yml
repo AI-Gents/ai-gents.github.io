@@ -1,0 +1,51 @@
+name: Select affected tests
+description: Lists the test files a pull request can affect, so CI runs only those.
+inputs:
+  tests:
+    description: Space-separated test directories (or files) whose test_*.py files may be selected.
+    default: tests
+  run-all:
+    description: Extra regular expression; a changed path matching it, or the default dependency and test-configuration pattern, selects every test.
+    default: ''
+outputs:
+  mode:
+    description: "'all' (run the whole suite), 'some' (run the files listed in `files`) or 'none' (nothing to test)."
+    value: ${{ steps.select.outputs.mode }}
+  files:
+    description: Path of a file listing the selected test files, one per line (mode 'some').
+    value: ${{ steps.select.outputs.files }}
+runs:
+  using: composite
+  steps:
+    - id: select
+      shell: bash
+      env:
+        TESTS: ${{ inputs.tests }}
+        RUN_ALL: ${{ inputs.run-all }}
+        EVENT: ${{ github.event_name }}
+      run: |
+        files="$RUNNER_TEMP/selected-tests"
+        echo "files=$files" >> "$GITHUB_OUTPUT"
+        default='(^|/)(requirements[^/]*\.txt|pyproject\.toml|setup\.(py|cfg)|pytest\.ini|tox\.ini|conftest\.py|uv\.lock|poetry\.lock)$'
+        pattern="$default${RUN_ALL:+|$RUN_ALL}"
+        # Only a pull_request checkout is a merge commit whose first parent is the base.
+        if [[ "$EVENT" != pull_request* ]] || ! changed=$(git diff -z --name-only --no-renames HEAD^1 HEAD); then
+          echo "Not a pull request merge commit: running every test."
+          echo "mode=all" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        read -ra roots <<< "$TESTS"
+        if ! printf '%s' "$changed" | python3 "$GITHUB_ACTION_PATH/select_tests.py" --tests "${roots[@]}" \
+            --run-all "$pattern" > "$files"; then
+          echo "::warning::Test selection failed: running every test."
+          echo "mode=all" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        if [[ "$(cat "$files")" == ALL ]]; then
+          echo "A dependency, test configuration or CI file changed: running every test."
+          echo "mode=all" >> "$GITHUB_OUTPUT"
+        elif [[ -s "$files" ]]; then
+          echo "Test files this change can affect ($(wc -l < "$files")):"; cat "$files"
+          echo "mode=some" >> "$GITHUB_OUTPUT"
+        else
+          echo "No test can be affected by this change: skipping tests."
+          echo "mode=none" >> "$GITHUB_OUTPUT"
+        fi
