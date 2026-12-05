@@ -344,6 +344,42 @@ def test_tools_read_reviewed_revisions_not_the_checkout(repository):
     assert "does not exist" in invoke(read_file, path="missing.py")
 
 
+def follow(tool, **arguments):
+    """Every numbered line a paged tool returns, following its continuation hints to the end."""
+    seen, first_line = [], 1
+    while True:
+        page = invoke(tool, first_line=first_line, **arguments)
+        seen += re.findall(r"^\d+: .*$", page, re.M)
+        hint = re.search(r"continue with first_line=(\d+)", page)
+        if not hint:
+            return seen
+        first_line = int(hint.group(1))
+
+
+def test_paged_tools_never_skip_lines_past_the_byte_limit(tmp_path, monkeypatch):
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()
+
+    git("init", "--quiet")
+    (tmp_path / "wide.txt").write_text("")
+    git("add", ".")
+    git("-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    rows = [f"row{n:03d} " + "y" * 600 for n in range(200)]
+    rows[50] = "row050 " + "z" * (review.MAX_SOURCE_BYTES * 2)  # one line longer than a whole page
+    (tmp_path / "wide.txt").write_text("\n".join(rows) + "\n")
+    git("add", ".")
+    git("-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "wide")
+    head = git("rev-parse", "HEAD")
+    monkeypatch.chdir(tmp_path)
+    read_file, _, file_diff = review.repository_tools(head, base)
+
+    for lines in (follow(file_diff, path="wide.txt"), follow(read_file, path="wide.txt")):
+        markers = [re.search(r"row\d{3}", line).group() for line in lines if re.search(r"row\d{3}", line)]
+        assert markers == [f"row{n:03d}" for n in range(200)]
+        assert any(line.endswith("[line cut at the byte limit]") for line in lines)
+
+
 # ---------------------------------------------------------------- decision
 
 

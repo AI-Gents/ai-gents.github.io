@@ -431,6 +431,27 @@ def safe_path(path):
     return clean
 
 
+def page(lines, first_line, count, unit):
+    """Up to count numbered lines from first_line, whole lines only, within MAX_SOURCE_BYTES.
+
+    A single line longer than the budget is cut and marked; the next page starts at the first line not shown."""
+    out, size, index = [], 0, first_line
+    for line in lines[first_line - 1:first_line - 1 + count]:
+        numbered = str(index).encode() + b": " + line
+        if out and size + len(numbered) > MAX_SOURCE_BYTES:
+            break
+        if len(numbered) > MAX_SOURCE_BYTES:
+            numbered = numbered[:MAX_SOURCE_BYTES] + b" [line cut at the byte limit]\n"
+        out.append(numbered)
+        size += len(numbered)
+        index += 1
+    if not out:
+        return "No lines at that position."
+    end = index - 1
+    more = f"; continue with first_line={end + 1}" if end < len(lines) else ""
+    return f"{b''.join(out).decode(errors='replace')}\n[{unit} {first_line}-{end} of {len(lines)}{more}]"
+
+
 def repository_tools(head, base):
     """Bounded, read-only Git access to the reviewed head and its merge base."""
     from agents import function_tool
@@ -452,10 +473,7 @@ def repository_tools(head, base):
             return "The file does not exist at that revision."
         if b"\0" in contents[:8000]:
             return "The file is binary."
-        lines = contents.splitlines(keepends=True)
-        chunk = b"".join(str(index).encode() + b": " + line
-                         for index, line in enumerate(lines[first_line - 1:first_line + 149], first_line))
-        return limited(chunk) + f"\n[{len(lines)} lines total]" if chunk else "No lines at that position."
+        return page(contents.splitlines(keepends=True), first_line, 150, "lines")
 
     def search(text: str, path: str = ".", revision: str = "head") -> str:
         """Find a fixed string in files under a path at the PR head or base; returns up to 5 matching lines per file."""
@@ -480,11 +498,7 @@ def repository_tools(head, base):
             return "The diff is unavailable."
         if not lines:
             return "No change to that file."
-        chunk = lines[first_line - 1:first_line + 299]
-        text = limited(b"".join(str(index).encode() + b": " + line for index, line in enumerate(chunk, first_line)))
-        end = first_line + len(chunk) - 1
-        more = f"; continue with first_line={end + 1}" if end < len(lines) else ""
-        return f"{text}\n[diff lines {first_line}-{end} of {len(lines)}{more}]" if chunk else "No lines at that position."
+        return page(lines, first_line, 300, "diff lines")
 
     return [function_tool(read_file), function_tool(search), function_tool(file_diff)]
 
@@ -523,9 +537,7 @@ def organization_tools(repo, token):
         contents = base64.b64decode(item["content"])
         if b"\0" in contents[:8000]:
             return "The file is binary."
-        lines = contents.decode(errors="replace").splitlines()
-        chunk = "\n".join(f"{index}: {line}" for index, line in enumerate(lines[first_line - 1:first_line + 149], first_line))
-        return (chunk[:MAX_SOURCE_BYTES] + f"\n[{len(lines)} lines total]") if chunk else "No lines at that position."
+        return page(contents.splitlines(keepends=True), first_line, 150, "lines")
 
     def org_pull_requests(text: str) -> str:
         """Search pull requests (open, merged and closed) across all repositories of the owner; up to 15 results."""
