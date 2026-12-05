@@ -17,7 +17,12 @@ import time
 from repair import apply_edits, collect_edits, commit_repair, protected_path, repair_marker
 
 REVIEW_MODEL = "gpt-5.6-sol"
-REVIEWER_WORKFLOW = os.environ.get("REVIEW_WORKFLOW_NAME") or "Final quality PR"
+
+
+def own_workflow():
+    """This reviewer's workflow file name, from the running workflow's path (never its display name)."""
+    return os.environ.get("GITHUB_WORKFLOW_REF", "").split("@")[0].rsplit("/", 1)[-1] or "pr-review.yml"
+
 CHECK_WAIT = 240
 STALE_CHECK_SECONDS = 3 * 3600
 MAX_DIFF = 110_000
@@ -95,7 +100,7 @@ query($owner: String!, $repo: String!, $number: Int!, $after: String) {
         nodes {
           __typename
           ... on CheckRun { databaseId name status conclusion startedAt
-                            checkSuite { updatedAt app { slug } workflowRun { workflow { name } } } }
+                            checkSuite { updatedAt app { slug } workflowRun { workflow { resourcePath } } } }
           ... on StatusContext { context state createdAt }
         }
       } } } } }
@@ -144,7 +149,8 @@ def check_row(node):
         row = {"name": node["name"], "done": done, "id": node["databaseId"],
                "state": (node["conclusion"] or "FAILURE") if done else node["status"],
                "job": node["databaseId"] if (suite.get("app") or {}).get("slug") == "github-actions" else None,
-               "workflow": ((suite.get("workflowRun") or {}).get("workflow") or {}).get("name"),
+               # The workflow's path identifies it; any workflow can reuse a display name.
+               "workflow": ((suite.get("workflowRun") or {}).get("workflow") or {}).get("resourcePath"),
                # A rerun keeps its old suite; the suite's last update or this attempt's start dates it.
                "since": max(filter(None, (node.get("startedAt"), suite.get("updatedAt"))), default=None)}
     if not row["done"] and row["since"] and iso_age(row["since"]) > STALE_CHECK_SECONDS:
@@ -168,7 +174,8 @@ def pr_state(repo, number):
     else:
         raise RuntimeError("The PR head kept changing while its state was read.")
     rows = [check_row(node) for node in contexts]
-    status["checks"] = [row for row in rows if row.get("workflow") != REVIEWER_WORKFLOW]
+    reviewer = f"/{repo}/actions/workflows/{own_workflow()}"
+    status["checks"] = [row for row in rows if row.get("workflow") != reviewer]
     status["mergeable"] = data["mergeable"]
     status["reviews"] = [{"state": row["state"], "body": (row["body"] or "")[:800]}
                          for row in data["latestReviews"]["nodes"] if row["state"] != "PENDING"]
@@ -667,7 +674,7 @@ def decide(saved, model=run_model):
 
 def requeue(repo, number, head=None):
     """Start a fresh review of the same PR (the PR or main changed, or GitHub refused the merge)."""
-    workflow = os.environ.get("GITHUB_WORKFLOW_REF", "").split("@")[0].rsplit("/", 1)[-1] or "pr-review.yml"
+    workflow = own_workflow()
     attempt = int(os.environ.get("REVIEW_ATTEMPT") or 0)
     if attempt >= 3:
         summary("Three reviews in a row were overtaken by changes; the hourly sweep reviews this PR again.")
@@ -805,7 +812,8 @@ def sweep(token):
             for run in listing(f"repos/{repo}/actions/workflows/{workflow['id']}/runs?status={state}", token,
                                key="workflow_runs"):
                 numbers = set(re.findall(r"\b(\d+)\b", run["display_title"]))
-                if iso_age(run["created_at"]) < STALE_RUN_SECONDS:
+                # A rerun keeps its run's creation time; its own attempt started at run_started_at.
+                if iso_age(max(filter(None, (run["created_at"], run.get("run_started_at"))))) < STALE_RUN_SECONDS:
                     active |= numbers
                 elif numbers & {str(row["number"]) for row in idle}:
                     # A review that never started or hung past every job timeout is replaced.

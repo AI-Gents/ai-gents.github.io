@@ -99,7 +99,7 @@ def test_every_check_page_is_read(monkeypatch, pull_request):
     def node(n, conclusion="SUCCESS"):
         return {"__typename": "CheckRun", "databaseId": n, "name": f"job {n}", "status": "COMPLETED",
                 "conclusion": conclusion, "checkSuite": {"app": {"slug": "github-actions"},
-                                                         "workflowRun": {"workflow": {"name": "CI"}}}}
+                                                         "workflowRun": {"workflow": {"resourcePath": "/org/repo/actions/workflows/ci.yml"}}}}
 
     def graph(*args):
         later = any(str(arg).startswith("after=") for arg in args)
@@ -167,7 +167,7 @@ def test_a_log_that_cannot_be_read_says_why(monkeypatch, status, result, cause):
 
 
 def test_reviewer_ignores_its_own_jobs_when_waiting_for_checks(monkeypatch, pull_request):
-    monkeypatch.setattr(review, "REVIEWER_WORKFLOW", "Final quality PR")
+    monkeypatch.setenv("GITHUB_WORKFLOW_REF", "org/repo/.github/workflows/pr-review.yml@refs/heads/main")
     graph = {"data": {"repository": {"pullRequest": {
         "headRefOid": pull_request["head"]["sha"], "mergeable": "MERGEABLE",
         "latestReviews": {"nodes": []},
@@ -175,11 +175,12 @@ def test_reviewer_ignores_its_own_jobs_when_waiting_for_checks(monkeypatch, pull
             "pageInfo": {"hasNextPage": False},
             "nodes": [
                 {"__typename": "CheckRun", "databaseId": 1, "name": "review", "status": "IN_PROGRESS",
-                 "conclusion": None, "checkSuite": {"app": {"slug": "github-actions"},
-                                                    "workflowRun": {"workflow": {"name": "Final quality PR"}}}},
+                 "conclusion": None, "checkSuite": {"app": {"slug": "github-actions"}, "workflowRun": {"workflow": {
+                     "resourcePath": "/org/repo/actions/workflows/pr-review.yml"}}}},
+                # Another workflow may carry the reviewer's display name; only the path identifies the reviewer.
                 {"__typename": "CheckRun", "databaseId": 2, "name": "tests", "status": "COMPLETED",
-                 "conclusion": "FAILURE", "checkSuite": {"app": {"slug": "github-actions"},
-                                                         "workflowRun": {"workflow": {"name": "CI"}}}},
+                 "conclusion": "FAILURE", "checkSuite": {"app": {"slug": "github-actions"}, "workflowRun": {"workflow": {
+                     "resourcePath": "/org/repo/actions/workflows/final-quality-pr.yml"}}}},
                 {"__typename": "StatusContext", "context": "deploy/preview", "state": "PENDING"},
             ]}}}}]},
     }}}}
@@ -202,7 +203,7 @@ def test_a_check_stuck_for_hours_blocks_merge_instead_of_deferring_forever(pull_
         return review.check_row({"__typename": "CheckRun", "databaseId": 7, "name": "e2e", "status": "QUEUED",
                                  "conclusion": None, "startedAt": started,
                                  "checkSuite": {"updatedAt": ago(age), "app": {"slug": "github-actions"},
-                                                "workflowRun": {"workflow": {"name": "CI"}}}})
+                                                "workflowRun": {"workflow": {"resourcePath": "/org/repo/actions/workflows/ci.yml"}}}})
 
     assert review.pending_checks({"checks": [queued(timedelta(minutes=10))]}) == ["e2e"]
     # A rerun started minutes ago in a suite last touched hours ago is still running, not stuck.
@@ -820,11 +821,14 @@ def test_sweep_starts_reviews_only_for_idle_undecided_prs(monkeypatch, github_en
                                                        {"full_name": "org/b", "archived": False}]},
         "org/b/actions/workflows/pr-review.yml": review.GitHubError("workflow", "HTTP 404"),
         "org/a/actions/workflows/pr-review.yml": {"id": 77},
-        "org/a/pulls": [pr(1), pr(2, draft=True), pr(3, updated=fresh), pr(4), pr(5), pr(6)],
+        "org/a/pulls": [pr(1), pr(2, draft=True), pr(3, updated=fresh), pr(4), pr(5), pr(6), pr(7)],
         "status=in_progress": {"workflow_runs": [{"id": 70, "display_title": "Final quality review 4",
                                                   "created_at": fresh}]},
         "status=queued": {"workflow_runs": [{"id": 71, "display_title": "Final quality review 5", "created_at": old}]},
         "status=requested": {"workflow_runs": [{"id": 72, "display_title": "Final quality review 6", "created_at": old}]},
+        # A rerun of an old run started a moment ago: it is active, not stale.
+        "status=waiting": {"workflow_runs": [{"id": 73, "display_title": "Final quality review 7", "created_at": old,
+                                              "run_started_at": fresh}]},
         "runs/71/cancel": {}, "runs/72/cancel": {},
         "status=": {"workflow_runs": []},
         "dispatches": {},
