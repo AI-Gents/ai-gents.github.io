@@ -129,13 +129,26 @@ def test_every_failed_check_gets_a_log_tail_within_one_budget(monkeypatch, statu
     status["checks"] = [check(f"job {n}", "FAILURE", job=n) for n in range(1, 41)]
     log = ("\n".join(f"step {n}" for n in range(5000)) + "\nFAILED: the real cause\nPost job cleanup.\n"
            + "\n".join(f"git config --unset {n}" for n in range(300)))
-    monkeypatch.setattr(review.subprocess, "run", lambda *a, **k: Mock(stdout=log.encode()))
+    monkeypatch.setattr(review.subprocess, "run", lambda *a, **k: Mock(returncode=0, stdout=log.encode(), stderr=b""))
 
     logs = review.failure_logs("org/repo", status)
 
     assert [row["check"] for row in logs] == [f"job {n}" for n in range(1, 41)]
     assert all(row["log_tail"].endswith("FAILED: the real cause") for row in logs)
     assert sum(len(row["log_tail"]) for row in logs) <= review.MAX_LOG_TOTAL
+
+
+@pytest.mark.parametrize("result,cause", [
+    (Mock(returncode=1, stdout=b"", stderr=b"HTTP 403: Resource not accessible by integration"), "HTTP 403"),
+    (Mock(returncode=0, stdout=b"", stderr=b""), "empty log"),
+])
+def test_a_log_that_cannot_be_read_says_why(monkeypatch, status, result, cause):
+    status["checks"] = [check("tests", "FAILURE", job=7)]
+    monkeypatch.setattr(review.subprocess, "run", lambda *a, **k: result)
+
+    [row] = review.failure_logs("org/repo", status)
+
+    assert row["log_tail"].startswith("No log available (") and cause in row["log_tail"]
 
 
 def test_reviewer_ignores_its_own_jobs_when_waiting_for_checks(monkeypatch, pull_request):
@@ -655,6 +668,29 @@ def test_refused_merge_starts_a_fresh_review(monkeypatch, github_env, pull_reque
     dispatch = github.calls[-1]
     assert dispatch["args"][-1] == "repos/org/repo/actions/workflows/pr-review.yml/dispatches"
     assert dispatch["payload"] == {"ref": "main", "inputs": {"pr": "1", "apply": "true", "attempt": "2"}}
+
+
+def test_a_maintainers_authorization_survives_a_refused_merge_for_the_same_head_only(
+        monkeypatch, github_env, pull_request, status):
+    pull_request["user"]["login"] = "outsider"
+    pull_request["head"]["repo"] = {"full_name": "fork/repo"}  # repair is impossible, so only merge or close
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("GITHUB_ACTOR", "maintainer")
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    github = FakeGitHub({"pulls/1/merge": review.GitHubError("merge", "HTTP 405: Base branch was modified"),
+                         "dispatches": {}, "repos/org/repo": {"default_branch": "main"}})
+    monkeypatch.setattr(review, "gh", github)
+
+    review.publish("org/repo", "1", entry(pull_request, "merge"), True)
+
+    # The re-review is started by the reviewer itself, not by the maintainer.
+    inputs = github.calls[-1]["payload"]["inputs"]
+    monkeypatch.setenv("GITHUB_ACTOR", "final-quality-pr[bot]")
+    monkeypatch.setenv("REVIEW_TRUSTED_HEAD", inputs["trusted_head"])
+    assert review.decision_rules(pull_request, status, "org/repo", "1", "Fix") == {
+        "repair": "the branch lives in a fork"}
+    pull_request["head"]["sha"] = "f" * 40  # the author pushed: the maintainer has not seen this head
+    assert "no write access" in review.decision_rules(pull_request, status, "org/repo", "1", "Fix")["merge"]
 
 
 def test_hold_is_never_published(monkeypatch, github_env, pull_request):

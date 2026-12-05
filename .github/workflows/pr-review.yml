@@ -24,6 +24,9 @@ on:
       attempt:
         description: Requeue counter after a refused merge
         default: '0'
+      trusted_head:
+        description: Head commit a maintainer already authorized for merging (set by re-reviews)
+        default: ''
 
 permissions:
   contents: read
@@ -58,6 +61,7 @@ jobs:
         id: review
         with:
           phase: review
+          trusted-head: ${{ inputs.trusted_head || '' }}
           pr: ${{ inputs.pr || github.event.pull_request.number }}
           github-token: ${{ github.token }}
           codex-token: ${{ secrets.CODEX_ACCESS_TOKEN }}
@@ -83,6 +87,7 @@ jobs:
       - uses: ./.github/actions/final-quality-pr
         with:
           phase: publish
+          trusted-head: ${{ inputs.trusted_head || '' }}
           pr: ${{ needs.review.outputs.pr }}
           github-token: ${{ github.token }}
           app-client-id: ${{ vars.FINAL_QUALITY_PR_CLIENT_ID }}

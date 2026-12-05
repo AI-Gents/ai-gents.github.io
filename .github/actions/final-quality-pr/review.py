@@ -237,20 +237,26 @@ def failure_logs(repo, status):
     logs, failed = [], failed_checks(status)
     tail = min(MAX_LOG, MAX_LOG_TOTAL // max(1, len(failed)))
     for row in failed:
-        text = ""
+        text, problem = "", "the check is not a GitHub Actions job"
         if row.get("job"):
             try:
                 result = subprocess.run(["gh", "api", f"repos/{repo}/actions/jobs/{row['job']}/logs"],
                                         capture_output=True, timeout=90)
-                text = result.stdout.decode("utf-8", errors="replace")
-            except subprocess.SubprocessError:
-                text = ""
+                text = result.stdout.decode("utf-8", errors="replace") if result.returncode == 0 else ""
+                problem = result.stderr.decode("utf-8", errors="replace").strip()[-300:] or "empty log"
+            except subprocess.SubprocessError as exc:
+                problem = type(exc).__name__
         # Drop runner timestamps and colour codes so the tail holds the failure itself.
         # The runner's post-job cleanup follows the failure; the tail must end before it.
         text = text.split("Post job cleanup.", 1)[0]
         lines = [re.sub(r"\x1b\[[0-9;]*m", "", re.sub(r"^\S+Z ", "", line)) for line in text.splitlines()]
         lines = [line for line in lines if line.strip() and not line.startswith("##[group]")]
-        logs.append({"check": row["name"], "log_tail": "\n".join(lines)[-tail:] or "No log available."})
+        body = "\n".join(lines)[-tail:]
+        if not body:
+            # Say why, so a missing log is never mistaken for a missing failure.
+            body = f"No log available ({problem})."
+            print(f"{row['name']}: {body}", flush=True)
+        logs.append({"check": row["name"], "log_tail": body})
     return logs
 
 
@@ -266,11 +272,18 @@ def can_write(repo, login):
         raise
 
 
+def dispatch_trusted(repo, head):
+    """A person with write access started this review, or a re-review of the same head they authorized."""
+    if os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
+        return False
+    # Only writers and this reviewer can dispatch, so the carried head cannot widen trust; a new
+    # head never matches it and needs a new human dispatch.
+    return os.environ.get("REVIEW_TRUSTED_HEAD") == head or can_write(repo, os.environ.get("GITHUB_ACTOR", ""))
+
+
 def merge_trusted(repo, pr):
     """The author has write access, or a person with write access started this review."""
-    actor = os.environ.get("GITHUB_ACTOR", "")
-    started_by_writer = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and can_write(repo, actor)
-    return started_by_writer or can_write(repo, (pr.get("user") or {}).get("login", ""))
+    return dispatch_trusted(repo, pr["head"]["sha"]) or can_write(repo, (pr.get("user") or {}).get("login", ""))
 
 
 def discussion(repo, pr):
@@ -649,16 +662,19 @@ def decide(saved, model=run_model):
 # ---------------------------------------------------------------- publication
 
 
-def requeue(repo, number):
+def requeue(repo, number, head=None):
     """Start a fresh review of the same PR (the PR or main changed, or GitHub refused the merge)."""
     workflow = os.environ.get("GITHUB_WORKFLOW_REF", "").split("@")[0].rsplit("/", 1)[-1] or "pr-review.yml"
     attempt = int(os.environ.get("REVIEW_ATTEMPT") or 0)
     if attempt >= 3:
         summary("Three reviews in a row were overtaken by changes; the hourly sweep reviews this PR again.")
         return
+    inputs = {"pr": str(number), "apply": "true", "attempt": str(attempt + 1)}
+    if head and dispatch_trusted(repo, head):
+        inputs["trusted_head"] = head  # keep a maintainer's authorization for this head only
     branch = gh("api", f"repos/{repo}")["default_branch"]
     gh("api", "--method", "POST", f"repos/{repo}/actions/workflows/{workflow}/dispatches",
-       payload={"ref": branch, "inputs": {"pr": str(number), "apply": "true", "attempt": str(attempt + 1)}})
+       payload={"ref": branch, "inputs": inputs})
 
 
 def close_pr(repo, number, reason, head, token):
@@ -702,7 +718,7 @@ def publish(repo, number, entry, apply):
         return
     if fingerprint(repo, pr, status) != entry["state"]:
         summary("Main, checks, reviews or the description changed after the review; reviewing again.")
-        requeue(repo, number)
+        requeue(repo, number, entry["head"])
         return
     api = endpoint(repo, number)
     if action == "close":
@@ -730,7 +746,7 @@ def publish(repo, number, entry, apply):
                                    "a PR that changes workflow files.") from exc
             if re.search(r"HTTP 40[59]", exc.output):
                 summary("GitHub refused the merge (base moved or head changed); reviewing again.")
-                requeue(repo, number)
+                requeue(repo, number, entry["head"])
                 return
             raise
         if not response.get("merged"):

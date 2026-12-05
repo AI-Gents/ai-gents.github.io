@@ -28,6 +28,9 @@ inputs:
   attempt:
     description: Requeue counter for refused merges
     default: '0'
+  trusted-head:
+    description: Head commit a maintainer already authorized for merging
+    default: ''
 outputs:
   pr:
     description: PR number reviewed
@@ -45,6 +48,7 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.github-token }}
         REVIEW_PR: ${{ inputs.pr }}
+        REVIEW_TRUSTED_HEAD: ${{ inputs.trusted-head }}
       run: python3 "$GITHUB_ACTION_PATH/review.py" snapshot
     # Minted before any third-party runtime is installed, so no installed code ever runs
     # while the App private key is present in this job.
@@ -80,6 +84,7 @@ runs:
         ORG_READ_TOKEN: ${{ steps.org-read.outputs.token }}
         CHACK_DISABLE_CODEX_NATIVE_WEB: '1'
         CHACK_CODEX_EXEC_TIMEOUT_SECONDS: '1200'
+        REVIEW_TRUSTED_HEAD: ${{ inputs.trusted-head }}
       run: '"$RUNNER_TEMP/pr-review-venv/bin/python" "$GITHUB_ACTION_PATH/review.py" review'
     - name: Mint the publishing App token
       if: inputs.phase == 'publish' && inputs.apply == 'true'
@@ -116,6 +121,7 @@ runs:
         GH_TOKEN: ${{ inputs.github-token }}
         PR_REVIEW_GITHUB_TOKEN: ${{ steps.app.outputs.token }}
         REVIEW_PR: ${{ inputs.pr }}
+        REVIEW_TRUSTED_HEAD: ${{ inputs.trusted-head }}
         REVIEW_DECISION: ${{ inputs.decision }}
         REVIEW_APPLY: ${{ inputs.apply }}
         REVIEW_ATTEMPT: ${{ inputs.attempt }}
