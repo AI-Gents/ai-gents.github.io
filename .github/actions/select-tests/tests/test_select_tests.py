@@ -83,7 +83,7 @@ def test_a_changed_test_runs_itself_and_dependencies_or_configuration_run_everyt
     assert chosen(root, ".github/workflows/deploy.yml") == []
 
 
-def test_the_action_step_selects_for_every_file_of_a_multi_file_pull_request(tmp_path):
+def run_action(tmp_path, change):
     import os
     import subprocess
 
@@ -96,19 +96,31 @@ def test_the_action_step_selects_for_every_file_of_a_multi_file_pull_request(tmp
     subprocess.run([*git, "init", "-q"], check=True)
     subprocess.run([*git, "add", "-A"], check=True)
     subprocess.run([*git, "commit", "-qm", "base"], check=True)
-    (root / "app/core.py").write_text("def f(): return 2\n")
-    (root / "app/agent_chack.yaml").write_text("system_prompt: bye\n")
-    subprocess.run([*git, "commit", "-qam", "two files"], check=True)
+    change(root)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "change"], check=True)
     temp, output = tmp_path / "runner", tmp_path / "output"
     temp.mkdir()
     env = {**os.environ, "RUNNER_TEMP": str(temp), "GITHUB_OUTPUT": str(output), "TESTS": "tests",
            "RUN_ALL": "", "EVENT": "pull_request", "GITHUB_ACTION_PATH": str(action.parent)}
     subprocess.run(["bash", "-e", "-c", script], cwd=root, env=env, check=True, capture_output=True)
-    assert "mode=some" in output.read_text().split("\n")
-    assert (temp / "selected-tests").read_text().split() == [
-        "tests/test_core.py", "tests/test_prompt.py", "tests/test_service.py"]
+    return output.read_text().split("\n"), (temp / "selected-tests").read_text().split()
+
+
+def test_an_unread_file_skips_every_test(tmp_path):
+    mode, files = run_action(tmp_path, lambda root: (root / "NOTES.txt").write_text("x\n"))
+    assert "mode=none" in mode and files == []
 
 
 def test_a_bare_wildcard_string_in_a_test_does_not_select_it_for_every_file(tmp_path):
     root = repo(tmp_path, LAYOUT)
     assert chosen(root, ".github/workflows/review.yml") == []
+
+
+def test_the_action_step_selects_for_every_file_of_a_multi_file_pull_request(tmp_path):
+    def change(root):
+        (root / "app/core.py").write_text("def f(): return 2\n")
+        (root / "app/agent_chack.yaml").write_text("system_prompt: bye\n")
+    mode, files = run_action(tmp_path, change)
+    assert "mode=some" in mode
+    assert files == ["tests/test_core.py", "tests/test_prompt.py", "tests/test_service.py"]
