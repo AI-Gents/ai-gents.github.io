@@ -21,7 +21,7 @@ REVIEWER_WORKFLOW = os.environ.get("REVIEW_WORKFLOW_NAME") or "Final quality PR"
 CHECK_WAIT = 240
 STALE_CHECK_SECONDS = 3 * 3600
 MAX_DIFF = 110_000
-MAX_DESCRIPTION = 8_000
+MAX_DESCRIPTION = 30_000
 MAX_LOG = 5_000
 MAX_LOGS = 3
 MAX_REASON = 1_200
@@ -273,6 +273,21 @@ def decision_rules(pr, status, repo, number, head_commit_message):
     return blocked
 
 
+def newest(path, total, count=10):
+    """The newest `count` items of an oldest-first, 100-per-page GitHub listing of `total` items."""
+    last = max(1, -(-total // 100))
+    rows = gh("api", f"{path}?per_page=100&page={last}")
+    if len(rows) < count and last > 1:
+        rows = gh("api", f"{path}?per_page=100&page={last - 1}") + rows
+    return rows[-count:]
+
+
+def bounded_description(body):
+    if len(body) <= MAX_DESCRIPTION:
+        return body
+    return body[:MAX_DESCRIPTION] + f"\n[Description truncated: {len(body)} characters, first {MAX_DESCRIPTION} shown.]"
+
+
 def snapshot(repo, number):
     deadline = time.monotonic() + CHECK_WAIT
     while True:
@@ -322,15 +337,15 @@ def snapshot(repo, number):
         diff = "".join(kept)
 
     api = endpoint(repo, number)
-    comments = gh("api", f"repos/{repo}/issues/{number}/comments?per_page=100")[-10:]
-    inline = gh("api", f"{api}/comments?per_page=100")[-10:]
+    comments = newest(f"repos/{repo}/issues/{number}/comments", pr.get("comments", 0))
+    inline = newest(f"{api}/comments", pr.get("review_comments", 0))
     commits = gh("api", f"{api}/commits?per_page=100")
     related = gh("api", f"repos/{repo}/pulls?state=open&per_page=30")
     blocked = decision_rules(pr, status, repo, number, git("log", "-1", "--format=%B", head))
     evidence = {
         "pr": f"https://github.com/{repo}/pull/{number}",
         "title": pr["title"][:300],
-        "description": (pr["body"] or "")[:MAX_DESCRIPTION],
+        "description": bounded_description(pr["body"] or ""),
         "allowed_actions": [action for action in ACTIONS if action not in blocked],
         "not_allowed": blocked,
         "changed_files": files,

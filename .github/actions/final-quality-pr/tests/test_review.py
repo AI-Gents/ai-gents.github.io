@@ -133,6 +133,20 @@ def test_unknown_mergeability_blocks_merge(pull_request, status):
     assert "not computed" in review.decision_rules(pull_request, status, "org/repo", "1", "Fix")["merge"]
 
 
+def test_discussion_is_the_newest_comments_even_past_the_first_page(monkeypatch):
+    pages = {1: [{"id": n} for n in range(100)], 2: [{"id": n} for n in range(100, 104)]}
+    monkeypatch.setattr(review, "gh", lambda _api, path: pages[int(path.rsplit("page=", 1)[1])])
+
+    assert [row["id"] for row in review.newest("repos/org/repo/issues/1/comments", 104)] == list(range(94, 104))
+    assert [row["id"] for row in review.newest("repos/org/repo/issues/1/comments", 0)] == list(range(90, 100))
+
+
+def test_a_long_description_is_kept_whole_up_to_the_bound_and_says_when_cut():
+    assert review.bounded_description("x" * 20_000) == "x" * 20_000
+    cut = review.bounded_description("y" * (review.MAX_DESCRIPTION + 5))
+    assert cut.endswith(f"first {review.MAX_DESCRIPTION} shown.]") and cut.count("y") == review.MAX_DESCRIPTION
+
+
 def test_snapshot_defers_while_checks_run(monkeypatch, pull_request, status):
     status["checks"].append(check("tests", "IN_PROGRESS", done=False))
     monkeypatch.setattr(review, "CHECK_WAIT", 0)
