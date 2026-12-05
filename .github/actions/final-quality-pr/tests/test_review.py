@@ -983,16 +983,25 @@ def test_a_repair_github_cannot_take_is_posted_as_a_comment_and_the_run_succeeds
 
 def test_a_retried_unapplied_repair_does_not_repeat_its_comment(monkeypatch, github_env, pull_request, status):
     edits = [{"path": "big.py", "before": "x = 1", "after": "x = 2"}]
+    monkeypatch.setenv("REVIEWER_APP", "final-quality")
     first = unappliable_repair(monkeypatch, pull_request, status, [])
     monkeypatch.setattr(review, "gh", first)
     review.publish("org/repo", "1", entry(pull_request, "repair", edits), True)
     [posted] = [call for call in first.calls if call["payload"] is not None]
 
-    again = unappliable_repair(monkeypatch, pull_request, status, [{"body": posted["payload"]["body"]}])
+    again = unappliable_repair(monkeypatch, pull_request, status,
+                               [{"user": {"type": "Bot", "login": "final-quality[bot]"}, "body": posted["payload"]["body"]}])
     monkeypatch.setattr(review, "gh", again)
     review.publish("org/repo", "1", entry(pull_request, "repair", edits), True)
 
     assert [call for call in again.calls if call["payload"] is not None] == []
+
+    # The same text from a person is not the reviewer's comment: it is posted again as the App.
+    copy = unappliable_repair(monkeypatch, pull_request, status,
+                              [{"user": {"type": "User", "login": "dev"}, "body": posted["payload"]["body"]}])
+    monkeypatch.setattr(review, "gh", copy)
+    review.publish("org/repo", "1", entry(pull_request, "repair", edits), True)
+    assert len([call for call in copy.calls if call["payload"] is not None]) == 1
 
 
 def test_an_unapplied_repair_that_cannot_be_explained_fails_with_both_causes(

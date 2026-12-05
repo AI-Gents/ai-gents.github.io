@@ -935,11 +935,14 @@ def awaiting_author(repo, number, head, comments=None, token=None):
     latest = newest(f"repos/{repo}/issues/{number}/comments", comments, count=1, token=token)
     if not latest:
         return False
-    user = latest[0].get("user") or {}
-    # Only this reviewer's App posts as `<slug>[bot]`; a person or another App quoting the marker holds nothing.
     # The marker must be the comment's last line: quoted edit text can contain a marker for another head.
-    return (user.get("type") == "Bot" and user.get("login") == f"{app}[bot]"
-            and (latest[0].get("body") or "").endswith("\n" + unapplied_marker(head)))
+    return own_comment(latest[0]) and (latest[0].get("body") or "").endswith("\n" + unapplied_marker(head))
+
+
+def own_comment(row):
+    """Only this reviewer's App posts as `<slug>[bot]`; a person or another App posting the same text is not it."""
+    app, user = os.environ.get("REVIEWER_APP", ""), row.get("user") or {}
+    return bool(app) and user.get("type") == "Bot" and user.get("login") == f"{app}[bot]"
 
 
 def unapplied_repair_body(reason, edits, cause):
@@ -965,7 +968,7 @@ def post_unapplied_repair(repo, pr, reason, edits, cause, token):
     number, head = pr["number"], pr["head"]["sha"]
     body = unapplied_repair_body(reason, edits, cause) + "\n" + unapplied_marker(head)
     latest = newest(f"repos/{repo}/issues/{number}/comments", pr.get("comments", 0), count=1)
-    if latest and latest[0]["body"] == body:  # a retried publish does not repeat itself
+    if latest and latest[0]["body"] == body and own_comment(latest[0]):  # a retried publish does not repeat itself
         return True
     # Sent on stdin, so a long body never meets the argument-size limit.
     posted = gh("api", "--method", "POST", f"repos/{repo}/issues/{number}/comments", payload={"body": body}, token=token)
