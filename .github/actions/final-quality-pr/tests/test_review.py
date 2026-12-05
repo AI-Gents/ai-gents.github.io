@@ -640,7 +640,7 @@ def test_merge_pins_the_reviewed_head_and_records_the_reason_without_a_comment(
 def test_close_explains_once_then_closes(monkeypatch, github_env, pull_request, status):
     monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
     closed = {"state": "closed", "merged": False}
-    github = FakeGitHub({"issues/1/comments?": [], "issues/1/comments": {"id": 5}, "--method PATCH": {},
+    github = FakeGitHub({"issues/1/comments?": [], "issues/1/comments": {"id": 5}, "--method PATCH": pull_request,
                          "pulls/1": lambda *_: closed if any("PATCH" in c["args"] for c in github.calls) else pull_request})
     monkeypatch.setattr(review, "gh", github)
 
@@ -655,7 +655,7 @@ def test_a_retried_close_does_not_repeat_its_comment_and_a_failed_close_removes_
         monkeypatch, github_env, pull_request, status):
     monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
     body = "Final quality review closed this PR: Verified in parser.py.\n\nPush a fix and reopen the PR to get a new review."
-    github = FakeGitHub({"issues/1/comments?": [{"body": body}], "--method PATCH": {},
+    github = FakeGitHub({"issues/1/comments?": [{"body": body}], "--method PATCH": pull_request,
                          "pulls/1": lambda *_: ({"state": "closed", "merged": False}
                                                 if any("PATCH" in c["args"] for c in github.calls) else pull_request)})
     monkeypatch.setattr(review, "gh", github)
@@ -684,6 +684,23 @@ def test_close_stops_when_a_push_lands_just_before_it(monkeypatch, github_env, p
     review.publish("org/repo", "1", reviewed, True)
 
     assert len(github.calls) == 1 and "new commits arrived" in github_env.read_text()
+
+
+def test_a_push_racing_the_close_is_reopened_and_its_reason_withdrawn(monkeypatch, github_env, pull_request, status):
+    reviewed = entry(pull_request, "close")
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    pushed = dict(pull_request, head=dict(pull_request["head"], sha="c" * 40))
+    github = FakeGitHub({"state=open": {}, "--method PATCH": pushed, "--method DELETE": {},
+                         "issues/1/comments?": [], "issues/1/comments": {"id": 5}, "pulls/1": pull_request})
+    monkeypatch.setattr(review, "gh", github)
+
+    review.publish("org/repo", "1", reviewed, True)
+
+    writes = [call["args"][2:] for call in github.calls if "--method" in call["args"]]
+    assert writes == [("PATCH", "repos/org/repo/pulls/1", "-f", "state=closed"),
+                      ("PATCH", "repos/org/repo/pulls/1", "-f", "state=open"),
+                      ("DELETE", "repos/org/repo/issues/comments/5")]
+    assert "new commits arrived" in github_env.read_text()
 
 
 def test_new_commits_during_review_are_left_to_their_own_review(monkeypatch, github_env, pull_request, status):

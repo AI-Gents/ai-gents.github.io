@@ -774,15 +774,24 @@ def close_pr(repo, number, reason, head, token):
     if pr["head"]["sha"] != head:
         return False
     latest = newest(f"repos/{repo}/issues/{number}/comments", pr.get("comments", 0), count=1)
-    comment = None
-    if not latest or latest[0]["body"] != body:  # a retried close does not post the reason twice
+    if latest and latest[0]["body"] == body:  # a retried close does not post the reason twice
+        comment = latest[0]
+    else:
         comment = gh("api", f"repos/{repo}/issues/{number}/comments", "-f", f"body={body}", token=token)
+
+    def withdraw():  # never leave a "closed" explanation on an open PR
+        gh("api", "--method", "DELETE", f"repos/{repo}/issues/comments/{comment['id']}", token=token)
+
     try:
-        gh("api", "--method", "PATCH", endpoint(repo, number), "-f", "state=closed", token=token)
+        closed = gh("api", "--method", "PATCH", endpoint(repo, number), "-f", "state=closed", token=token)
     except GitHubError:
-        if comment:  # never leave a "closed" explanation on an open PR
-            gh("api", "--method", "DELETE", f"repos/{repo}/issues/comments/{comment['id']}", token=token)
+        withdraw()
         raise
+    # The close records the head it closed; a push that landed after the check above is unreviewed: undo the close.
+    if closed["head"]["sha"] != head:
+        gh("api", "--method", "PATCH", endpoint(repo, number), "-f", "state=open", token=token)
+        withdraw()
+        return False
     return True
 
 
