@@ -34,7 +34,7 @@ concurrency:
 
 jobs:
   review:
-    # Fork runs carry no PR number to serialize on; their PRs are reviewed from pull_request_target and the sweep.
+    # Fork runs carry no PR number to serialize on; their PRs are reviewed by the hourly sweep.
     if: >-
       github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'pull_request'
       && github.event.workflow_run.head_repository.full_name == github.repository)
