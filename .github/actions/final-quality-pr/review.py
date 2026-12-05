@@ -248,13 +248,19 @@ def snapshot(repo, number):
             return {"reason": "The PR is a draft; it is reviewed when marked ready."}
         if pr["base"]["ref"] != pr["base"]["repo"]["default_branch"]:
             return {"reason": "The PR does not target the default branch."}
-        waiting = pending_checks(status) or (["mergeability"] if status["mergeable"] == "UNKNOWN" else [])
+        waiting = (pending_checks(status) or (["mergeability"] if status["mergeable"] == "UNKNOWN" else [])
+                   or ([] if status["checks"] else ["the first check"]))
         if not waiting or time.monotonic() >= deadline:
             break
         time.sleep(20)
     if pending_checks(status):
         return {"reason": "Waiting for checks: " + ", ".join(pending_checks(status))
                 + ". The review starts again when they complete."}
+    # A fresh push can reach the reviewer before CI registers; only a dispatched review
+    # (hourly sweep or maintainer) judges a head on which no check ever started.
+    if not status["checks"] and os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
+        return {"reason": "No check has started on this head yet. The review starts again when checks "
+                          "complete or at the hourly sweep."}
     rerun = rerun_flaky(repo, status)
     if rerun:
         return {"reason": f"Rerunning {len(rerun)} failed workflow run(s) once to rule out flakiness; "
@@ -307,7 +313,7 @@ def snapshot(repo, number):
                            if row["number"] != int(number)],
     }
     # Keep PR text intact as JSON data without giving it native prompt delimiters.
-    return {"head": head, "base": merge_base, "blocked": blocked,
+    return {"head": head, "base": merge_base, "main": pr["base"]["sha"], "blocked": blocked,
             "evidence": compact(evidence).replace("<", "\\u003c")}
 
 
@@ -519,6 +525,23 @@ def requeue(repo, number):
        payload={"ref": branch, "inputs": {"pr": str(number), "apply": "true", "attempt": str(attempt + 1)}})
 
 
+def main_changed_reviewed_files(repo, number, reviewed, current):
+    """Whether main moved since the review in a file this PR changes (the merge would combine unreviewed code)."""
+    if reviewed == current:
+        return False
+    moved = gh("api", f"repos/{repo}/compare/{reviewed}...{current}?per_page=100")
+    if moved.get("status") != "ahead" or len(moved.get("files") or []) >= 300:
+        return True  # main was rewritten or the file list is truncated: review again
+    touched = set()
+    for page in range(1, 31):
+        rows = gh("api", f"{endpoint(repo, number)}/files?per_page=100&page={page}")
+        touched |= {name for row in rows for name in (row["filename"], row.get("previous_filename")) if name}
+        if len(rows) < 100:
+            break
+    changed = {name for row in moved["files"] for name in (row["filename"], row.get("previous_filename")) if name}
+    return bool(changed & touched)
+
+
 def close_pr(repo, number, reason, token):
     body = f"Final quality review closed this PR: {reason}\n\nPush a fix and reopen the PR to get a new review."
     gh("api", f"repos/{repo}/issues/{number}/comments", "-f", f"body={body.replace('@', '@' + chr(0x200b))}",
@@ -542,6 +565,9 @@ def publish(repo, number, entry, apply):
     if pr["head"]["sha"] != entry["head"]:
         summary("Nothing applied: new commits arrived during the review; they get their own review.")
         return
+    if pr["draft"] or pr["base"]["ref"] != pr["base"]["repo"]["default_branch"]:
+        summary("Nothing applied: the PR became a draft or was retargeted during the review.")
+        return
     api = endpoint(repo, number)
     if action == "close":
         close_pr(repo, number, reason, token)
@@ -558,6 +584,10 @@ def publish(repo, number, entry, apply):
     else:
         if failed_checks(status) or pending_checks(status):
             summary("Checks changed after the review; reviewing again.")
+            requeue(repo, number)
+            return
+        if main_changed_reviewed_files(repo, number, entry["main"], pr["base"]["sha"]):
+            summary("Main changed files this PR touches after the review; reviewing again.")
             requeue(repo, number)
             return
         try:
@@ -659,7 +689,8 @@ def main():
         return
     if mode == "review":
         saved = json.loads(state_file.read_text())
-        action_output("decision", compact({"head": saved["head"], "decision": decide(saved)}))
+        action_output("decision", compact({"head": saved["head"], "main": saved["main"],
+                                           "decision": decide(saved)}))
         return
     number = resolve_pr(repo) if mode == "snapshot" else os.environ.get("REVIEW_PR", "")
     if mode == "snapshot" and not number:

@@ -49,7 +49,7 @@ def github_env(monkeypatch, tmp_path):
 
 
 def entry(pull_request, action, edits=()):
-    return {"head": pull_request["head"]["sha"],
+    return {"head": pull_request["head"]["sha"], "main": pull_request["base"]["sha"],
             "decision": {"action": action, "reason": "Verified in parser.py.", "edits": list(edits)}}
 
 
@@ -308,6 +308,59 @@ def test_new_commits_during_review_are_left_to_their_own_review(monkeypatch, git
 
     assert github.calls == []
     assert "new commits arrived" in github_env.read_text()
+
+
+def test_snapshot_waits_for_the_first_check_and_only_a_dispatched_review_judges_without_one(
+        monkeypatch, pull_request, status):
+    status["checks"] = []
+    monkeypatch.setattr(review, "CHECK_WAIT", 0)
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_target")
+
+    saved = review.snapshot("org/repo", "1")
+
+    assert "evidence" not in saved and saved["reason"].startswith("No check has started")
+
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setattr(review, "rerun_flaky", lambda *_: [])
+    monkeypatch.setattr(review, "fetch_revisions", lambda *_: None)
+    monkeypatch.setattr(review, "git", lambda *_a, **_k: "")
+    monkeypatch.setattr(review, "gh", FakeGitHub({"compare": {"merge_base_commit": {"sha": "b" * 40}},
+                                                  "comments": [], "commits": [], "pulls?state=open": []}))
+
+    saved = review.snapshot("org/repo", "1")
+
+    assert "merge" in saved["blocked"] and saved["main"] == "b" * 40
+
+
+@pytest.mark.parametrize("main_files, merges", [(["docs/other.md"], True), (["parser.py"], False)])
+def test_merge_reviews_again_when_main_changed_a_file_of_the_pr(
+        monkeypatch, github_env, pull_request, status, main_files, merges):
+    reviewed = entry(pull_request, "merge")
+    pull_request["base"]["sha"] = "c" * 40
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    github = FakeGitHub({
+        f"compare/{'b' * 40}...{'c' * 40}": {"status": "ahead", "files": [{"filename": name} for name in main_files]},
+        "pulls/1/files": [{"filename": "parser.py"}],
+        "pulls/1/merge": {"merged": True}, "dispatches": {}, "repos/org/repo/actions": {},
+        "pulls/1": {"state": "closed", "merged": True}, "repos/org/repo": {"default_branch": "main"}})
+    monkeypatch.setattr(review, "gh", github)
+
+    review.publish("org/repo", "1", reviewed, True)
+
+    assert any("repos/org/repo/pulls/1/merge" in call["args"] for call in github.calls) is merges
+    assert ("reviewing again" in github_env.read_text()) is not merges
+
+
+def test_draft_or_retargeted_pr_is_left_alone(monkeypatch, github_env, pull_request, status):
+    pull_request["draft"] = True
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    github = FakeGitHub({})
+    monkeypatch.setattr(review, "gh", github)
+
+    review.publish("org/repo", "1", entry(pull_request, "merge"), True)
+
+    assert github.calls == [] and "became a draft" in github_env.read_text()
 
 
 def test_refused_merge_starts_a_fresh_review(monkeypatch, github_env, pull_request, status):
