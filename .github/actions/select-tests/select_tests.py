@@ -68,11 +68,16 @@ def specific(pattern: str) -> bool:
     return len(stem) >= 3
 
 
+def extension(pattern: str) -> bool:
+    """A glob that names a file extension (``*.tf``), not a bare wildcard such as a CORS ``"*"``."""
+    return re.search(r"\.[\w-]+$", PurePosixPath(pattern).name) is not None
+
+
 def names_file(source: str, globs: list[str], path: str, any_glob: bool) -> bool:
     name = PurePosixPath(path).name
     if path in source or (len(name) > 3 and re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-])", source)):
         return True
-    return any((any_glob or specific(pattern)) and (fnmatch(name, pattern) or fnmatch(path, "*/" + pattern.lstrip("*/")))
+    return any(((any_glob and extension(pattern)) or specific(pattern)) and (fnmatch(name, pattern) or fnmatch(path, "*/" + pattern.lstrip("*/")))
                for pattern in globs)
 
 

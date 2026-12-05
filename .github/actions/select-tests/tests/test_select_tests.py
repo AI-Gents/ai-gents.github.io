@@ -35,6 +35,7 @@ LAYOUT = {
     "tests/test_docs.py": "README = open('README.md').read()\n",
     "tests/test_terraform.py": "from pathlib import Path\nFILES = Path('.').glob('*.tf')\n",
     "main.tf": "resource {}\n",
+    "tests/test_cors.py": "HEADERS = {'Access-Control-Allow-Origin': '*', 'q': 'a?b'}\n",
     "tests/helpers.py": "from app.core import f\n",
     "README.md": "docs\n",
     "docs/guide.md": "guide\n",
@@ -106,3 +107,8 @@ def test_the_action_step_selects_for_every_file_of_a_multi_file_pull_request(tmp
     assert "mode=some" in output.read_text().split("\n")
     assert (temp / "selected-tests").read_text().split() == [
         "tests/test_core.py", "tests/test_prompt.py", "tests/test_service.py"]
+
+
+def test_a_bare_wildcard_string_in_a_test_does_not_select_it_for_every_file(tmp_path):
+    root = repo(tmp_path, LAYOUT)
+    assert chosen(root, ".github/workflows/review.yml") == []
