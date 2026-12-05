@@ -13,6 +13,14 @@ mutation($input: CreateCommitOnBranchInput!) {
 """
 
 
+class GraphQLRejected(RuntimeError):
+    """GitHub answered the commit with a GraphQL error, which may be final or worth a retry."""
+
+    def __init__(self, output):
+        super().__init__(output)
+        self.output = output
+
+
 def repair_marker(number):
     return f"Final quality review repair for PR #{number}"
 
@@ -104,5 +112,6 @@ def commit_repair(gh, repo, number, pr, edits, reason, token):
     }}}
     result = gh("api", "graphql", token=token, payload=payload)
     if result.get("errors"):
-        raise ValueError(result["errors"][0].get("message", "GitHub rejected the commit"))
+        error = result["errors"][0]
+        raise GraphQLRejected(f"GraphQL: {error.get('type', '')}: {error.get('message', 'GitHub rejected the commit')}")
     return result["data"]["createCommitOnBranch"]["commit"]

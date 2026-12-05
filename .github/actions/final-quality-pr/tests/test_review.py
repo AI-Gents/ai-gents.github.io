@@ -302,7 +302,7 @@ def test_unknown_mergeability_blocks_merge(pull_request, status):
 
 def test_discussion_is_the_newest_comments_even_past_the_first_page(monkeypatch):
     pages = {1: [{"id": n} for n in range(100)], 2: [{"id": n} for n in range(100, 104)]}
-    monkeypatch.setattr(review, "gh", lambda _api, path: pages[int(path.rsplit("page=", 1)[1])])
+    monkeypatch.setattr(review, "gh", lambda _api, path, **_: pages[int(path.rsplit("page=", 1)[1])])
 
     assert [row["id"] for row in review.newest("repos/org/repo/issues/1/comments", 104)] == list(range(94, 104))
     assert [row["id"] for row in review.newest("repos/org/repo/issues/1/comments", 0)] == list(range(90, 100))
@@ -618,6 +618,30 @@ def test_repair_that_does_not_match_the_head_is_redecided(repository):
     assert decision["edits"][0]["after"] == "return (text or '').strip()"
 
 
+def test_a_repair_github_could_not_commit_is_redecided_at_review_time(repository, monkeypatch):
+    base, head = repository
+    tree = Path.cwd()
+    (tree / "link.py").symlink_to("parser.py")
+    (tree / "huge.txt").write_text("y" * (repair.MAX_FILE_BYTES + 1))
+    subprocess.check_call(["git", "add", "link.py", "huge.txt"])
+    subprocess.check_call(["git", "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "more"])
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    answers = iter([
+        {"action": "repair", "reason": "Fix.", "edits": [{"path": "link.py", "before": "parser.py", "after": "x"}]},
+        {"action": "repair", "reason": "Fix.", "edits": [{"path": "huge.txt", "before": "y" * 10, "after": "z"}]},
+        {"action": "close", "reason": "Cannot be repaired here."},
+    ])
+    rejected = []
+
+    def model(prompt, *_):
+        rejected.append(prompt.rsplit("rejected: ", 1)[-1] if "rejected: " in prompt else "")
+        return next(answers)
+
+    with pytest.raises(RuntimeError, match="larger than"):  # both repairs are refused, never reaching publish
+        review.decide({"evidence": "{}", "blocked": {}, "head": head, "base": base}, model=model)
+    assert "link.py is not a regular file" in rejected[1]
+
+
 # ---------------------------------------------------------------- publication
 
 
@@ -926,6 +950,223 @@ def test_repair_commits_ordered_edits_on_the_reviewed_head(monkeypatch, github_e
     assert github.calls[-1]["token"] == "app-token"
 
 
+def unappliable_repair(monkeypatch, pull_request, status, comments):
+    """A repair whose file GitHub serves without content (over 1 MB), so it cannot be committed."""
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    pull_request["comments"] = len(comments)
+    return FakeGitHub({
+        "contents/big.py": {"type": "file", "encoding": "none", "content": ""},
+        "issues/1/comments?": comments,
+        "issues/1/comments": {"id": 9},
+        "pulls/1": pull_request,
+    })
+
+
+def test_a_repair_github_cannot_take_is_posted_as_a_comment_and_the_run_succeeds(
+        monkeypatch, github_env, pull_request, status):
+    edits = [{"path": "big.py", "before": "x = 1", "after": "x = 2  # see ```fenced``` docs, ask @owner"}]
+    github = unappliable_repair(monkeypatch, pull_request, status, [])
+    monkeypatch.setattr(review, "gh", github)
+
+    review.publish("org/repo", "1", entry(pull_request, "repair", edits), True)
+
+    [posted] = [call for call in github.calls if call["payload"] is not None]
+    assert posted["args"] == ("api", "--method", "POST", "repos/org/repo/issues/1/comments")
+    assert posted["token"] == "app-token"
+    body = posted["payload"]["body"]
+    assert "big.py is not a regular text file" in body and "Reason: Verified in parser.py." in body
+    assert "````\nx = 2  # see ```fenced``` docs" in body  # a longer fence keeps the quoted backticks intact
+    assert "@owner" not in body  # no one is pinged by quoted text
+    assert not any("graphql" in call["args"] for call in github.calls)
+    assert "posted on the PR instead" in github_env.read_text()
+
+
+def test_a_retried_unapplied_repair_does_not_repeat_its_comment(monkeypatch, github_env, pull_request, status):
+    edits = [{"path": "big.py", "before": "x = 1", "after": "x = 2"}]
+    monkeypatch.setenv("REVIEWER_APP", "final-quality")
+    first = unappliable_repair(monkeypatch, pull_request, status, [])
+    monkeypatch.setattr(review, "gh", first)
+    review.publish("org/repo", "1", entry(pull_request, "repair", edits), True)
+    [posted] = [call for call in first.calls if call["payload"] is not None]
+
+    again = unappliable_repair(monkeypatch, pull_request, status,
+                               [{"user": {"type": "Bot", "login": "final-quality[bot]"}, "body": posted["payload"]["body"]}])
+    monkeypatch.setattr(review, "gh", again)
+    review.publish("org/repo", "1", entry(pull_request, "repair", edits), True)
+
+    assert [call for call in again.calls if call["payload"] is not None] == []
+
+    # The same text from a person is not the reviewer's comment: it is posted again as the App.
+    copy = unappliable_repair(monkeypatch, pull_request, status,
+                              [{"user": {"type": "User", "login": "dev"}, "body": posted["payload"]["body"]}])
+    monkeypatch.setattr(review, "gh", copy)
+    review.publish("org/repo", "1", entry(pull_request, "repair", edits), True)
+    assert len([call for call in copy.calls if call["payload"] is not None]) == 1
+
+
+def test_an_unapplied_repair_that_cannot_be_explained_fails_with_both_causes(
+        monkeypatch, github_env, pull_request, status):
+    edits = [{"path": "big.py", "before": "x = 1", "after": "x = 2"}]
+    github = unappliable_repair(monkeypatch, pull_request, status, [])
+    github.routes["issues/1/comments"] = review.GitHubError("gh api", "HTTP 403: Forbidden")
+    monkeypatch.setattr(review, "gh", github)
+
+    with pytest.raises(RuntimeError) as failure:
+        review.publish("org/repo", "1", entry(pull_request, "repair", edits), True)
+
+    assert "big.py is not a regular text file" in str(failure.value) and "HTTP 403: Forbidden" in str(failure.value)
+
+
+def test_a_push_while_the_repair_is_explained_withdraws_the_comment(monkeypatch, github_env, pull_request, status):
+    edits = [{"path": "big.py", "before": "x = 1", "after": "x = 2"}]
+    github = unappliable_repair(monkeypatch, pull_request, status, [])
+    pushed = dict(pull_request, head=dict(pull_request["head"], sha="c" * 40))
+    github.routes = {"--method DELETE": {}, **github.routes,
+                     "pulls/1": lambda *_: pushed if any(c["payload"] for c in github.calls) else pull_request}
+    monkeypatch.setattr(review, "gh", github)
+
+    review.publish("org/repo", "1", entry(pull_request, "repair", edits), True)
+
+    assert github.calls[-1]["args"][:4] == ("api", "--method", "DELETE", "repos/org/repo/issues/comments/9")
+    assert "new commits arrived" in github_env.read_text()
+
+
+@pytest.mark.parametrize("login, kind, head, waits", [
+    ("final-quality[bot]", "Bot", "a" * 40, True),
+    ("final-quality[bot]", "Bot", "c" * 40, False),  # a push since the comment
+    ("other-app[bot]", "Bot", "a" * 40, False),  # another installed App cannot hold reviews
+    ("final-quality[bot]", "User", "a" * 40, False),  # nor a person quoting the marker
+])
+def test_a_head_whose_repair_could_not_be_committed_waits_for_its_author(
+        monkeypatch, pull_request, login, kind, head, waits):
+    monkeypatch.setenv("REVIEWER_APP", "final-quality")
+    row = {"user": {"type": kind, "login": login}, "body": "proposed edits\n" + review.unapplied_marker(head)}
+    monkeypatch.setattr(review, "gh", FakeGitHub({"issues/1/comments?": [row]}))
+
+    assert review.awaiting_author("org/repo", 1, "a" * 40, comments=1) is waits
+
+    monkeypatch.setattr(review, "gh", FakeGitHub({"issues/1/comments?": [row, {"user": {"type": "User"}, "body": "done?"}]}))
+    assert review.awaiting_author("org/repo", 1, "a" * 40, comments=2) is False  # a reply gets a new review
+
+    monkeypatch.delenv("REVIEWER_APP")
+    monkeypatch.setattr(review, "gh", FakeGitHub({"issues/1/comments?": [row]}))
+    assert review.awaiting_author("org/repo", 1, "a" * 40, comments=1) is False  # no identity, no hold
+
+
+@pytest.mark.parametrize("answer", ["HTTP 503: Service Unavailable", "HTTP 403: API rate limit exceeded",
+                                    "error connecting to api.github.com: could not resolve host", "HTTP 401: Bad credentials",
+                                    "unexpected failure"])
+def test_a_repair_refused_by_an_outage_fails_for_a_retry_instead_of_being_posted(
+        monkeypatch, github_env, pull_request, status, answer):
+    import base64
+
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    github = FakeGitHub({
+        "contents/parser.py": {"type": "file", "encoding": "base64", "content": base64.b64encode(b"x = 1\n").decode()},
+        "graphql": review.GitHubError("gh api graphql", answer),
+        "pulls/1": pull_request,
+    })
+    monkeypatch.setattr(review, "gh", github)
+
+    with pytest.raises(review.GitHubError):
+        review.publish("org/repo", "1", entry(pull_request, "repair", [{"path": "parser.py", "before": "x = 1", "after": "x = 2"}]), True)
+
+    assert not any("comments" in " ".join(call["args"]) for call in github.calls)
+
+
+@pytest.mark.parametrize("answer", ["GraphQL: A file exceeds the maximum size (createCommitOnBranch)",
+                                    "HTTP 422: Validation Failed"])
+def test_a_repair_github_rejects_for_good_is_posted(monkeypatch, github_env, pull_request, status, answer):
+    import base64
+
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    pull_request["comments"] = 0
+    github = FakeGitHub({
+        "contents/parser.py": {"type": "file", "encoding": "base64", "content": base64.b64encode(b"x = 1\n").decode()},
+        "graphql": review.GitHubError("gh api graphql", answer),
+        "issues/1/comments?": [], "issues/1/comments": {"id": 9},
+        "pulls/1": pull_request,
+    })
+    monkeypatch.setattr(review, "gh", github)
+
+    review.publish("org/repo", "1", entry(pull_request, "repair", [{"path": "parser.py", "before": "x = 1", "after": "x = 2"}]), True)
+
+    [posted] = [call for call in github.calls if call["payload"] is not None and "body" in call["payload"]]
+    assert answer.split(":")[0] in posted["payload"]["body"]
+
+
+@pytest.mark.parametrize("error, posted", [
+    ({"type": "UNPROCESSABLE", "message": "A file exceeds the maximum size"}, True),
+    ({"message": "Something went wrong while executing your query. Please retry."}, False),
+    ({"type": "INTERNAL", "message": "Unknown"}, False),
+    ({"message": "Unclassified answer"}, False),
+])
+def test_a_graphql_error_in_the_commit_answer_is_posted_only_when_final(
+        monkeypatch, github_env, pull_request, status, error, posted):
+    import base64
+
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    pull_request["comments"] = 0
+    github = FakeGitHub({
+        "contents/parser.py": {"type": "file", "encoding": "base64", "content": base64.b64encode(b"x = 1\n").decode()},
+        "graphql": {"errors": [error]},
+        "issues/1/comments?": [], "issues/1/comments": {"id": 9},
+        "pulls/1": pull_request,
+    })
+    monkeypatch.setattr(review, "gh", github)
+    edits = [{"path": "parser.py", "before": "x = 1", "after": "x = 2"}]
+
+    if posted:
+        review.publish("org/repo", "1", entry(pull_request, "repair", edits), True)
+    else:
+        with pytest.raises(repair.GraphQLRejected):
+            review.publish("org/repo", "1", entry(pull_request, "repair", edits), True)
+
+    comments = [call for call in github.calls if call["payload"] is not None and "body" in call["payload"]]
+    assert len(comments) == (1 if posted else 0)
+
+
+def test_a_marker_quoted_inside_the_edits_holds_nothing(monkeypatch):
+    monkeypatch.setenv("REVIEWER_APP", "final-quality")
+    later = "c" * 40
+    body = review.unapplied_repair_body("Fix.", [{"path": "a.py", "before": "x", "after": review.unapplied_marker(later)}], "refused")
+    row = {"user": {"type": "Bot", "login": "final-quality[bot]"}, "body": body + "\n" + review.unapplied_marker("a" * 40)}
+    monkeypatch.setattr(review, "gh", FakeGitHub({"issues/1/comments?": [row]}))
+
+    assert review.awaiting_author("org/repo", 1, later, comments=1) is False
+    assert review.awaiting_author("org/repo", 1, "a" * 40, comments=1) is True
+
+
+def test_the_unapplied_repair_comment_stays_within_githubs_limit():
+    edits = [{"path": f"f{n}.py", "before": "a" * 7_000, "after": "b" * 7_000} for n in range(8)]
+
+    body = review.unapplied_repair_body("r" * review.MAX_REASON, edits, "too large")
+
+    assert len(body) < 65_536
+    assert "f0.py" in body and "starting with `f2.py`, exceed the comment budget" in body
+
+
+def test_an_exhausted_quota_waits_for_its_reset_before_retrying(monkeypatch):
+    now = 1_000_000
+    answers = [subprocess.CompletedProcess([], 1, "", "gh: API rate limit exceeded for installation (HTTP 403)"),
+               subprocess.CompletedProcess([], 0, json.dumps({"resources": {"core": {"remaining": 0, "reset": now + 100}}}), ""),
+               subprocess.CompletedProcess([], 0, '{"id": 3}', "")]
+    commands, slept = [], []
+    monkeypatch.setattr(review.subprocess, "run", lambda command, **_: commands.append(command) or answers.pop(0))
+    monkeypatch.setattr(review.time, "time", lambda: now)
+    monkeypatch.setattr(review.time, "sleep", slept.append)
+
+    assert review.gh("api", "repos/org/repo/issues/1/comments") == {"id": 3}
+    assert commands[1] == ["gh", "api", "rate_limit"] and slept == [102]
+
+    answers[:] = [subprocess.CompletedProcess([], 1, "", "gh: API rate limit exceeded (HTTP 403)"),
+                  subprocess.CompletedProcess([], 0, json.dumps({"resources": {"core": {"remaining": 0, "reset": now + 7200}}}), ""),
+                  subprocess.CompletedProcess([], 0, "{}", "")]
+    slept.clear()
+    review.gh("api", "x")
+    assert slept == [review.RATE_LIMIT_MAX_WAIT]  # never longer than the publish job can wait
+
+
 @pytest.mark.parametrize("path", [".github/workflows/ci.yml", "AGENTS.md", "docs/CODEOWNERS", "../x", ".git/config"])
 def test_repairs_never_touch_workflows_policy_or_git_paths(path):
     with pytest.raises(ValueError):
@@ -962,15 +1203,23 @@ def test_sweep_starts_reviews_only_for_idle_undecided_prs(monkeypatch, github_en
     old, fresh = "2020-01-01T00:00:00Z", "2999-01-01T00:00:00Z"
 
     def pr(number, updated=old, draft=False):
-        return {"number": number, "draft": draft, "updated_at": updated,
+        return {"number": number, "draft": draft, "updated_at": updated, "head": {"sha": f"{number}" * 40},
                 "base": {"ref": "main", "repo": {"default_branch": "main"}}}
 
+    def held(number, login):  # newest comment: an uncommittable repair for this PR's current head
+        return [{"user": {"type": "Bot", "login": login}, "body": "edits\n" + review.unapplied_marker(f"{number}" * 40)}]
+
+    monkeypatch.setenv("REVIEWER_APP", "final-quality")
     github = FakeGitHub({
+        "issues/8/comments?": held(8, "final-quality[bot]"),
+        "issues/9/comments?": held(9, "other-app[bot]"),  # another App cannot hold a review
+        "issues/comments": [], "/comments?": [],
+        "org/a/issues/": {"comments": 1},
         "installation/repositories": {"repositories": [{"full_name": "org/a", "archived": False},
                                                        {"full_name": "org/b", "archived": False}]},
         "org/b/actions/workflows/pr-review.yml": review.GitHubError("workflow", "HTTP 404"),
         "org/a/actions/workflows/pr-review.yml": {"id": 77},
-        "org/a/pulls": [pr(1), pr(2, draft=True), pr(3, updated=fresh), pr(4), pr(5), pr(6), pr(7)],
+        "org/a/pulls": [pr(1), pr(2, draft=True), pr(3, updated=fresh), pr(4), pr(5), pr(6), pr(7), pr(8), pr(9)],
         "status=in_progress": {"workflow_runs": [{"id": 70, "display_title": "Final quality review 4",
                                                   "created_at": fresh}]},
         "status=queued": {"workflow_runs": [{"id": 71, "display_title": "Final quality review 5", "created_at": old}]},
@@ -987,10 +1236,11 @@ def test_sweep_starts_reviews_only_for_idle_undecided_prs(monkeypatch, github_en
     review.sweep("app-token")
 
     started = [call["payload"]["inputs"]["pr"] for call in github.calls if call["payload"]]
-    assert started == ["1", "5", "6"]  # 5's queued and 6's requested runs are hours old: cancelled and replaced
+    # 5's queued and 6's requested runs are hours old: cancelled and replaced; 8 waits for its author
+    assert started == ["1", "5", "6", "9"]
     assert {call["args"][-1] for call in github.calls} >= {"repos/org/a/actions/runs/71/cancel",
                                                           "repos/org/a/actions/runs/72/cancel"}
-    assert "Started 3 review(s) across 2 repositories." in github_env.read_text()
+    assert "Started 4 review(s) across 2 repositories." in github_env.read_text()
 
 
 def test_an_unreadable_repository_fails_the_sweep_after_the_others_are_swept(monkeypatch, github_env):
@@ -1001,7 +1251,7 @@ def test_an_unreadable_repository_fails_the_sweep_after_the_others_are_swept(mon
         "org/denied/actions/workflows/pr-review.yml": review.GitHubError("workflow", "HTTP 403: rate limit exceeded"),
         "org/none/actions/workflows/pr-review.yml": review.GitHubError("workflow", "HTTP 404: Not Found"),
         "org/ok/actions/workflows/pr-review.yml": {"id": 77},
-        "org/ok/pulls": [{"number": 1, "draft": False, "updated_at": old,
+        "org/ok/pulls": [{"number": 1, "draft": False, "updated_at": old, "head": {"sha": "a" * 40},
                           "base": {"ref": "main", "repo": {"default_branch": "main"}}}],
         "status=": {"workflow_runs": []},
         "dispatches": {},

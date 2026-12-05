@@ -15,7 +15,7 @@ import sys
 import time
 from urllib.parse import quote
 
-from repair import apply_edits, collect_edits, commit_repair, protected_path, repair_marker
+from repair import MAX_FILE_BYTES, GraphQLRejected, apply_edits, collect_edits, commit_repair, protected_path, repair_marker
 
 REVIEW_MODEL = "gpt-5.6-sol"
 
@@ -38,6 +38,8 @@ COMMAND_SECONDS = 600  # one command
 COMMAND_BUDGET_SECONDS = 900  # all commands of one review
 SANDBOX_ROOT = "/srv/pr-sandbox"
 DECISION_ATTEMPTS = 2
+RATE_LIMIT_MAX_WAIT = 150  # three waits still fit the 10-minute publish job
+MAX_UNAPPLIED_REPAIR = 30_000  # proposed edits quoted in the comment when a repair cannot be committed
 CACHE_BREAKPOINT = "<!-- CHACK_PROMPT_CACHE_BREAKPOINT -->"
 ACTIONS = ("merge", "repair", "close")
 PASSING = {"SUCCESS", "NEUTRAL", "SKIPPED"}
@@ -79,11 +81,43 @@ def gh(*args, token=None, payload=None, attempts=4):
         if result.returncode == 0:
             return json.loads(result.stdout) if result.stdout.strip() else {}
         output = (result.stdout + result.stderr)[-2000:]
-        transient = re.search(r"HTTP 5\d\d|HTTP 429|rate limit|timed? ?out|connection reset|EOF", output, re.I)
-        if not transient or attempt == attempts - 1:
+        if not transient(output) or attempt == attempts - 1:
             raise GitHubError(f"gh {args[0]} {args[1] if len(args) > 1 else ''} failed", output)
-        time.sleep(15 * (attempt + 1))
+        delay = 15 * (attempt + 1)
+        if re.search(r"rate limit", output, re.I):
+            delay = max(delay, rate_limit_wait(env, "graphql" if "graphql" in args else "core"))
+        print(f"GitHub answered: {output.strip()[-300:]}; retrying in {delay}s", file=sys.stderr)
+        time.sleep(delay)
     raise AssertionError("unreachable")
+
+
+def transient(output):
+    """GitHub's answer says the call may succeed if retried later (outage, rate limit, network)."""
+    return bool(re.search(r"HTTP 5\d\d|HTTP 429|rate limit|timed? ?out|connection reset|EOF", output, re.I))
+
+
+def refused_for_good(output):
+    """GitHub rejected the request itself (bad input, conflict, too large), so retrying cannot help.
+    Anything else (network, DNS, outage, rate limit, credentials) is not known to be final."""
+    if transient(output) or re.search(r"retry|something went wrong|temporar|internal|unavailable|timeout", output, re.I):
+        return False
+    if re.search(r"HTTP (400|404|409|413|422)\b", output):
+        return True
+    # A GraphQL error is final only when it names a validation failure of this commit.
+    return bool(re.search(r"^GraphQL: .*(UNPROCESSABLE|NOT_FOUND|too large|exceeds|invalid|not a valid|does not exist"
+                          r"|is not a file|cannot be|must be)", output, re.M | re.I))
+
+
+def rate_limit_wait(env, resource, cap=RATE_LIMIT_MAX_WAIT):
+    """Seconds until the token's exhausted quota resets, capped so the job outlives the wait."""
+    result = subprocess.run(["gh", "api", "rate_limit"], text=True, capture_output=True, env=env, timeout=30)
+    try:
+        quota = json.loads(result.stdout)["resources"][resource]
+    except (ValueError, KeyError, TypeError):
+        return 60  # a secondary limit, or the quota is unreadable: GitHub asks for at least a minute
+    if quota.get("remaining", 1) > 0:
+        return 60
+    return int(min(cap, max(1, quota["reset"] - time.time() + 2)))
 
 
 def compact(data):
@@ -377,12 +411,12 @@ def decision_rules(pr, status, repo, number, head_commit_message, trusted=None):
     return blocked
 
 
-def newest(path, total, count=10):
+def newest(path, total, count=10, token=None):
     """The newest `count` items of an oldest-first, 100-per-page GitHub listing of `total` items."""
     last = max(1, -(-total // 100))
-    rows = gh("api", f"{path}?per_page=100&page={last}")
+    rows = gh("api", f"{path}?per_page=100&page={last}", token=token)
     if len(rows) < count and last > 1:
-        rows = gh("api", f"{path}?per_page=100&page={last - 1}") + rows
+        rows = gh("api", f"{path}?per_page=100&page={last - 1}", token=token) + rows
     return rows[-count:]
 
 
@@ -438,6 +472,9 @@ def snapshot(repo, number):
                           "the review starts again when they complete."}
 
     head = pr["head"]["sha"]
+    if awaiting_author(repo, number, head, pr.get("comments", 0)):
+        return {"reason": "The repair decided for this head could not be committed and is posted on the PR; "
+                          "it is reviewed again after a push or a new comment."}
     compare = gh("api", f"repos/{repo}/compare/{pr['base']['sha']}...{head}?per_page=1")
     merge_base = compare["merge_base_commit"]["sha"]
     main = pr["base"]["sha"]  # the default branch tip this review is fingerprinted against
@@ -740,12 +777,24 @@ def organization_tools(repo, token):
 
 
 def precheck_repair(head, edits):
-    """Apply the proposed edits to the head files locally so a bad match is caught before publishing."""
+    """Apply the proposed edits to the head files locally, with the limits GitHub's commit path has,
+    so an edit that could not be committed is redecided instead of reaching publication."""
     def load(path):
         try:
-            return git("show", f"{head}:{path}", binary=True, timeout=20).decode("utf-8")
+            entry = git("ls-tree", "-l", head, "--", path, timeout=20).strip()
         except subprocess.SubprocessError:
+            entry = ""
+        if not entry:
             return None
+        mode, kind, _sha, size = entry.split("\t", 1)[0].split()
+        if kind != "blob" or mode not in {"100644", "100755"}:
+            raise ValueError(f"{path} is not a regular file (a symlink, submodule or directory); a repair cannot edit it.")
+        if int(size) > MAX_FILE_BYTES:
+            raise ValueError(f"{path} is larger than {MAX_FILE_BYTES} bytes; a repair cannot edit it.")
+        try:
+            return git("show", f"{head}:{path}", binary=True, timeout=20).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{path} is not UTF-8 text; a repair cannot edit it.") from exc
     apply_edits(edits, load)
 
 
@@ -871,6 +920,64 @@ def close_pr(repo, number, reason, head, token):
     return True
 
 
+def unapplied_marker(head):
+    return f"<!-- final-quality-unapplied-repair {head} -->"
+
+
+def awaiting_author(repo, number, head, comments=None, token=None):
+    """True when the newest comment is this reviewer's uncommittable repair for `head`: deciding again
+    on the same evidence would only repeat it, so neither the sweep nor a review runs until a push or reply."""
+    app = os.environ.get("REVIEWER_APP", "")
+    if not app:
+        return False  # without this reviewer's identity no comment is trusted to hold reviews
+    if comments is None:
+        comments = gh("api", f"repos/{repo}/issues/{number}", token=token).get("comments", 0)
+    latest = newest(f"repos/{repo}/issues/{number}/comments", comments, count=1, token=token)
+    if not latest:
+        return False
+    # The marker must be the comment's last line: quoted edit text can contain a marker for another head.
+    return own_comment(latest[0]) and (latest[0].get("body") or "").endswith("\n" + unapplied_marker(head))
+
+
+def own_comment(row):
+    """Only this reviewer's App posts as `<slug>[bot]`; a person or another App posting the same text is not it."""
+    app, user = os.environ.get("REVIEWER_APP", ""), row.get("user") or {}
+    return bool(app) and user.get("type") == "Bot" and user.get("login") == f"{app}[bot]"
+
+
+def unapplied_repair_body(reason, edits, cause):
+    """The repair verdict with its edits quoted, bounded well under GitHub's 65,536-character comment limit."""
+    parts = [f"Final quality review asks for a repair it could not commit automatically ({cause}).\n\n"
+             f"Reason: {reason}\n\nProposed edits:"]
+    used = sum(map(len, parts))
+    for edit in edits:
+        fence = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", edit["before"] + edit["after"])), default=0))
+        block = (f"\n\n`{edit['path']}` replace:\n{fence}\n{edit['before']}\n{fence}\nwith:\n"
+                 f"{fence}\n{edit['after']}\n{fence}")
+        if used + len(block) > MAX_UNAPPLIED_REPAIR:
+            parts.append(f"\n\n(The remaining edits, starting with `{edit['path']}`, exceed the comment budget.)")
+            break
+        parts.append(block)
+        used += len(block)
+    parts.append("\n\nApply the change, or push a fix, to get a new review.")
+    return "".join(parts).replace("@", "@" + chr(0x200b))
+
+
+def post_unapplied_repair(repo, pr, reason, edits, cause, token):
+    """Post the repair once for this head; returns False when a push landed first (nothing is left behind)."""
+    number, head = pr["number"], pr["head"]["sha"]
+    body = unapplied_repair_body(reason, edits, cause) + "\n" + unapplied_marker(head)
+    latest = newest(f"repos/{repo}/issues/{number}/comments", pr.get("comments", 0), count=1)
+    if latest and latest[0]["body"] == body and own_comment(latest[0]):  # a retried publish does not repeat itself
+        return True
+    # Sent on stdin, so a long body never meets the argument-size limit.
+    posted = gh("api", "--method", "POST", f"repos/{repo}/issues/{number}/comments", payload={"body": body}, token=token)
+    if gh("api", endpoint(repo, number))["head"]["sha"] != head:  # edits for an older head must not linger
+        gh("api", "--method", "DELETE", f"repos/{repo}/issues/comments/{posted['id']}", token=token)
+        return False
+    return True
+
+
 def publish(repo, number, entry, apply):
     decision = validate_decision(entry["decision"])
     action, reason = decision["action"], decision["reason"]
@@ -902,11 +1009,27 @@ def publish(repo, number, entry, apply):
     elif action == "repair":
         try:
             commit = commit_repair(gh, repo, number, pr, decision["edits"], reason, token)
-        except (ValueError, GitHubError) as exc:
-            if gh("api", api)["head"]["sha"] != entry["head"]:
+        except (ValueError, GitHubError, GraphQLRejected) as exc:
+            if isinstance(exc, (GitHubError, GraphQLRejected)) and not refused_for_good(exc.output):
+                raise  # only a final rejection is explained; anything else fails so a later review retries
+            current = gh("api", api)
+            if current["head"]["sha"] != entry["head"]:
                 summary("Nothing applied: new commits arrived during the review; they get their own review.")
                 return
-            raise RuntimeError(f"The repair could not be committed: {exc} {getattr(exc, 'output', '')[-300:]}") from exc
+            # The verdict stands even when GitHub cannot take the edits (file too large, not a regular
+            # file, a fork branch): leave it on the PR for its author instead of failing the run.
+            cause = " ".join(str(exc).split())[:500]
+            try:
+                if not post_unapplied_repair(repo, current, reason, decision["edits"], cause, token):
+                    summary("Nothing applied: new commits arrived during the review; they get their own review.")
+                    return
+            except GitHubError as posted:
+                raise RuntimeError(f"The repair could not be committed ({cause}) "
+                                   f"nor explained on the PR ({posted})") from exc
+            summary(f"The repair could not be committed ({cause}); the verdict and proposed edits "
+                    "were posted on the PR instead.")
+            print(f"::warning::Repair not committed: {cause}")
+            return
         summary(f"Repair {commit['oid']} committed; checks and a new review run on it.")
         return
     else:
@@ -1007,6 +1130,8 @@ def sweep_repository(repo, token):
     for row in idle:
         if str(row["number"]) in active:
             continue
+        if awaiting_author(repo, row["number"], row["head"]["sha"], token=token):
+            continue  # its repair for this head is posted and waits for the author
         gh("api", "--method", "POST", f"repos/{repo}/actions/workflows/{workflow['id']}/dispatches", token=token,
            payload={"ref": default, "inputs": {"pr": str(row["number"]), "apply": "true"}})
         started += 1

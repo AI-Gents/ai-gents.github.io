@@ -42,8 +42,9 @@ runs:
   using: composite
   steps:
     - name: Identify this reviewer's App
-      # A carried authorization (trusted-head) counts only when this App started the run.
-      if: inputs.phase == 'review' && inputs.trusted-head != ''
+      # A carried authorization (trusted-head) counts only when this App started the run, and only this
+      # App's own comment can hold a head whose repair could not be committed.
+      if: inputs.phase == 'review'
       id: identity
       uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
       with:
@@ -158,6 +159,7 @@ runs:
       shell: bash
       env:
         PR_REVIEW_GITHUB_TOKEN: ${{ steps.sweep-app.outputs.token }}
+        REVIEWER_APP: ${{ steps.sweep-app.outputs.app-slug }}
       run: python3 "$GITHUB_ACTION_PATH/review.py" sweep
     - name: Apply the decision
       if: inputs.phase == 'publish'
