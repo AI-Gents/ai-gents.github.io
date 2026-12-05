@@ -56,7 +56,8 @@ SCHEMA = {
 
 class GitHubError(RuntimeError):
     def __init__(self, message, output=""):
-        super().__init__(message)
+        # Carry GitHub's answer in the message so a failed run's traceback shows the cause.
+        super().__init__(f"{message}: {output.strip()[-500:]}" if output.strip() else message)
         self.output = output
 
 
@@ -247,8 +248,11 @@ def failure_logs(repo, status):
         text, problem = "", "the check is not a GitHub Actions job"
         if row.get("job"):
             try:
-                result = subprocess.run(["gh", "api", f"repos/{repo}/actions/jobs/{row['job']}/logs"],
-                                        capture_output=True, timeout=90)
+                # Logs carry colour codes; newer gh refuses to print them unless allowed, older gh lacks the flag.
+                command = ["gh", "api", "--allow-escape-sequences", f"repos/{repo}/actions/jobs/{row['job']}/logs"]
+                result = subprocess.run(command, capture_output=True, timeout=90)
+                if result.returncode != 0 and b"unknown flag" in result.stderr:
+                    result = subprocess.run(command[:2] + command[3:], capture_output=True, timeout=90)
                 text = result.stdout.decode("utf-8", errors="replace") if result.returncode == 0 else ""
                 problem = result.stderr.decode("utf-8", errors="replace").strip()[-300:] or "empty log"
             except subprocess.SubprocessError as exc:

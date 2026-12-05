@@ -200,6 +200,29 @@ def test_a_log_that_cannot_be_read_says_why(monkeypatch, status, result, cause):
     assert row["log_tail"].startswith("No log available (") and cause in row["log_tail"]
 
 
+@pytest.mark.parametrize("gh_knows_the_flag", [True, False])
+def test_a_coloured_log_is_read_with_any_gh_version(monkeypatch, status, gh_knows_the_flag):
+    status["checks"] = [check("tests", "FAILURE", job=7)]
+    log = b"2026-12-05T09:51:25Z \x1b[31mFAILED: the real cause\x1b[0m\n"
+
+    def run(command, **kwargs):
+        flagged = "--allow-escape-sequences" in command
+        if flagged and not gh_knows_the_flag:
+            return Mock(returncode=1, stdout=b"", stderr=b"unknown flag: --allow-escape-sequences")
+        if not flagged and gh_knows_the_flag:
+            return Mock(returncode=1, stdout=b"", stderr=b"the response contains terminal escape sequences")
+        return Mock(returncode=0, stdout=log, stderr=b"")
+    monkeypatch.setattr(review.subprocess, "run", run)
+
+    [row] = review.failure_logs("org/repo", status)
+
+    assert row["log_tail"] == "FAILED: the real cause"
+
+
+def test_a_failed_github_call_names_githubs_answer():
+    assert "HTTP 422: Unexpected inputs provided" in str(review.GitHubError("gh api failed", "HTTP 422: Unexpected inputs provided\n"))
+
+
 def test_reviewer_ignores_its_own_jobs_when_waiting_for_checks(monkeypatch, pull_request):
     monkeypatch.setenv("GITHUB_WORKFLOW_REF", "org/repo/.github/workflows/pr-review.yml@refs/heads/main")
     graph = {"data": {"repository": {"pullRequest": {
