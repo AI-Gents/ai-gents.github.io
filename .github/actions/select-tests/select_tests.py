@@ -68,11 +68,11 @@ def specific(pattern: str) -> bool:
     return len(stem) >= 3
 
 
-def names_file(source: str, globs: list[str], path: str) -> bool:
+def names_file(source: str, globs: list[str], path: str, any_glob: bool) -> bool:
     name = PurePosixPath(path).name
     if path in source or (len(name) > 3 and re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-])", source)):
         return True
-    return any(specific(pattern) and (fnmatch(name, pattern) or fnmatch(path, "*/" + pattern.lstrip("*/")))
+    return any((any_glob or specific(pattern)) and (fnmatch(name, pattern) or fnmatch(path, "*/" + pattern.lstrip("*/")))
                for pattern in globs)
 
 
@@ -119,7 +119,8 @@ def select(root: Path, changed: list[str], test_roots: list[str], run_all: str) 
             else:
                 removed_modules |= suffixes(dotted(path))  # deleted or renamed away: its importers break
         else:
-            readers = {p for p, source in sources.items() if names_file(source, globs[p], path)}
+            # A test globbing an extension (``*.tf``) checks every such file; a module doing so is a generic walker.
+            readers = {p for p, source in sources.items() if names_file(source, globs[p], path, is_test(p))}
             data_readers |= readers
             # Package data nothing names (templates found by a directory walk) is read by its package's modules.
             for parent in PurePosixPath(path).parents if not readers else ():
