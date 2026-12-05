@@ -246,6 +246,8 @@ def failure_logs(repo, status):
             except subprocess.SubprocessError:
                 text = ""
         # Drop runner timestamps and colour codes so the tail holds the failure itself.
+        # The runner's post-job cleanup follows the failure; the tail must end before it.
+        text = text.split("Post job cleanup.", 1)[0]
         lines = [re.sub(r"\x1b\[[0-9;]*m", "", re.sub(r"^\S+Z ", "", line)) for line in text.splitlines()]
         lines = [line for line in lines if line.strip() and not line.startswith("##[group]")]
         logs.append({"check": row["name"], "log_tail": "\n".join(lines)[-tail:] or "No log available."})
@@ -278,10 +280,17 @@ def discussion(repo, pr):
             newest(f"repos/{repo}/pulls/{number}/comments", pr.get("review_comments", 0)))
 
 
-def fingerprint(repo, pr, status):
-    """Everything a decision was judged on that can change without a new head commit."""
+def judged_context(repo, pr):
+    """Merge trust and discussion, read once so evidence, allowed actions and fingerprint agree."""
     comments, inline = discussion(repo, pr)
-    return hashlib.sha256(compact({"trusted": merge_trusted(repo, pr),
+    return {"trusted": merge_trusted(repo, pr), "comments": comments, "inline": inline}
+
+
+def fingerprint(repo, pr, status, context=None):
+    """Everything a decision was judged on that can change without a new head commit."""
+    context = context or judged_context(repo, pr)
+    comments, inline = context["comments"], context["inline"]
+    return hashlib.sha256(compact({"trusted": context["trusted"],
         "title": pr["title"], "body": pr["body"] or "", "draft": pr["draft"], "base": pr["base"]["ref"],
         "main": pr["base"]["sha"], "mergeable": status["mergeable"],
         "discussion": [[row.get("id"), row.get("updated_at")] for row in comments + inline],
@@ -289,7 +298,7 @@ def fingerprint(repo, pr, status):
         "reviews": status["reviews"]}).encode()).hexdigest()[:16]
 
 
-def decision_rules(pr, status, repo, number, head_commit_message):
+def decision_rules(pr, status, repo, number, head_commit_message, trusted=None):
     """Which actions the evidence permits, with the reason for each exclusion."""
     blocked = {}
     failures = [row["name"] for row in failed_checks(status)]
@@ -301,7 +310,9 @@ def decision_rules(pr, status, repo, number, head_commit_message):
         blocked["merge"] = "GitHub has not computed whether the branch merges cleanly"
     elif not status["checks"]:
         blocked["merge"] = "no check ran on this head; a new commit (a repair) runs them"
-    if "merge" not in blocked and not merge_trusted(repo, pr):
+    if trusted is None:
+        trusted = merge_trusted(repo, pr)
+    if "merge" not in blocked and not trusted:
         blocked["merge"] = ("the author has no write access; a maintainer can start a review "
                             "from the Actions tab to allow merging")
     head_repo = pr["head"]["repo"]
@@ -389,10 +400,11 @@ def snapshot(repo, number):
         diff = "".join(kept)
 
     api = endpoint(repo, number)
-    comments, inline = discussion(repo, pr)
+    context = judged_context(repo, pr)
+    comments, inline = context["comments"], context["inline"]
     commits = gh("api", f"{api}/commits?per_page=100")
     related = gh("api", f"repos/{repo}/pulls?state=open&per_page=30")
-    blocked = decision_rules(pr, status, repo, number, git("log", "-1", "--format=%B", head))
+    blocked = decision_rules(pr, status, repo, number, git("log", "-1", "--format=%B", head), context["trusted"])
     evidence = {
         "pr": f"https://github.com/{repo}/pull/{number}",
         "title": pr["title"][:300],
@@ -416,7 +428,7 @@ def snapshot(repo, number):
                            if row["number"] != int(number)],
     }
     # Keep PR text intact as JSON data without giving it native prompt delimiters.
-    return {"head": head, "base": merge_base, "main": main, "state": fingerprint(repo, pr, status), "blocked": blocked,
+    return {"head": head, "base": merge_base, "main": main, "state": fingerprint(repo, pr, status, context), "blocked": blocked,
             "evidence": compact(evidence).replace("<", "\\u003c")}
 
 

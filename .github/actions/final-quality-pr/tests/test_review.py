@@ -127,7 +127,8 @@ def test_review_refuses_to_decide_without_the_owner_read_token(monkeypatch):
 
 def test_every_failed_check_gets_a_log_tail_within_one_budget(monkeypatch, status):
     status["checks"] = [check(f"job {n}", "FAILURE", job=n) for n in range(1, 41)]
-    log = "\n".join(f"step {n}" for n in range(5000)) + "\nFAILED: the real cause"
+    log = ("\n".join(f"step {n}" for n in range(5000)) + "\nFAILED: the real cause\nPost job cleanup.\n"
+           + "\n".join(f"git config --unset {n}" for n in range(300)))
     monkeypatch.setattr(review.subprocess, "run", lambda *a, **k: Mock(stdout=log.encode()))
 
     logs = review.failure_logs("org/repo", status)
@@ -291,9 +292,20 @@ def test_snapshot_builds_bounded_evidence_from_the_exact_revisions(monkeypatch, 
                          "pulls/1/comments": [], "pulls/1/commits": [], "pulls?state=open": []})
     monkeypatch.setattr(review, "gh", github)
 
+    reads = []
+
+    def changing_discussion(_repo, _pr):  # a comment is edited between any two reads
+        reads.append(1)
+        return [{"id": 7, "updated_at": f"t{len(reads)}", "user": {"login": "dev"}, "body": f"Read {len(reads)}."}], []
+
+    monkeypatch.setattr(review, "discussion", changing_discussion)
+
     saved = review.snapshot("org/repo", "1")
 
     evidence = json.loads(saved["evidence"])
+    assert len(reads) == 1 and evidence["conversation"][0]["body"] == "Read 1."
+    # Publication compares the fingerprint of what was shown, so the edit made after it is caught.
+    assert saved["state"] != review.fingerprint("org/repo", pull_request, status)
     assert (saved["head"], saved["base"]) == (head, base)
     assert "+    return text.strip()" in evidence["diff"]
     assert evidence["diff_omitted_files"] == ["big.txt"]
