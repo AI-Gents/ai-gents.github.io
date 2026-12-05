@@ -29,13 +29,15 @@ runs:
         default='(^|/)(requirements[^/]*\.txt|pyproject\.toml|setup\.(py|cfg)|pytest\.ini|tox\.ini|conftest\.py|uv\.lock|poetry\.lock)$'
         pattern="$default${RUN_ALL:+|$RUN_ALL}"
         # Only a pull_request checkout is a merge commit whose first parent is the base.
-        if [[ "$EVENT" != pull_request* ]] || ! changed=$(git diff -z --name-only --no-renames HEAD^1 HEAD); then
+        # A file, not a shell variable: bash drops the NUL bytes that separate the paths.
+        changed="$RUNNER_TEMP/changed-paths"
+        if [[ "$EVENT" != pull_request* ]] || ! git diff -z --name-only --no-renames HEAD^1 HEAD > "$changed"; then
           echo "Not a pull request merge commit: running every test."
           echo "mode=all" >> "$GITHUB_OUTPUT"; exit 0
         fi
         read -ra roots <<< "$TESTS"
-        if ! printf '%s' "$changed" | python3 "$GITHUB_ACTION_PATH/select_tests.py" --tests "${roots[@]}" \
-            --run-all "$pattern" > "$files"; then
+        if ! python3 "$GITHUB_ACTION_PATH/select_tests.py" --tests "${roots[@]}" \
+            --run-all "$pattern" < "$changed" > "$files"; then
           echo "::warning::Test selection failed: running every test."
           echo "mode=all" >> "$GITHUB_OUTPUT"; exit 0
         fi

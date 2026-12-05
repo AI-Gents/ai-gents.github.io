@@ -80,3 +80,29 @@ def test_a_changed_test_runs_itself_and_dependencies_or_configuration_run_everyt
     assert chosen(root, "tests/conftest.py") is None
     assert chosen(root, ".github/workflows/ci.yml") is None
     assert chosen(root, ".github/workflows/deploy.yml") == []
+
+
+def test_the_action_step_selects_for_every_file_of_a_multi_file_pull_request(tmp_path):
+    import os
+    import subprocess
+
+    action = Path(__file__).resolve().parents[1] / "action.yml"
+    lines = action.read_text().split("\n")
+    start = lines.index("      run: |") + 1
+    script = "\n".join(line[8:] for line in lines[start:])
+    root = repo(tmp_path / "repo", LAYOUT)
+    git = ["git", "-C", str(root), "-c", "user.email=t@t", "-c", "user.name=t"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "base"], check=True)
+    (root / "app/core.py").write_text("def f(): return 2\n")
+    (root / "app/agent_chack.yaml").write_text("system_prompt: bye\n")
+    subprocess.run([*git, "commit", "-qam", "two files"], check=True)
+    temp, output = tmp_path / "runner", tmp_path / "output"
+    temp.mkdir()
+    env = {**os.environ, "RUNNER_TEMP": str(temp), "GITHUB_OUTPUT": str(output), "TESTS": "tests",
+           "RUN_ALL": "", "EVENT": "pull_request", "GITHUB_ACTION_PATH": str(action.parent)}
+    subprocess.run(["bash", "-e", "-c", script], cwd=root, env=env, check=True, capture_output=True)
+    assert "mode=some" in output.read_text().split("\n")
+    assert (temp / "selected-tests").read_text().split() == [
+        "tests/test_core.py", "tests/test_prompt.py", "tests/test_service.py"]
