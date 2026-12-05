@@ -1029,6 +1029,36 @@ def test_a_head_whose_repair_could_not_be_committed_waits_for_its_author(
     assert review.awaiting_author("org/repo", 1, "a" * 40, comments=1) is False  # no identity, no hold
 
 
+@pytest.mark.parametrize("answer", ["HTTP 503: Service Unavailable", "HTTP 403: API rate limit exceeded"])
+def test_a_repair_refused_by_an_outage_fails_for_a_retry_instead_of_being_posted(
+        monkeypatch, github_env, pull_request, status, answer):
+    import base64
+
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    github = FakeGitHub({
+        "contents/parser.py": {"type": "file", "encoding": "base64", "content": base64.b64encode(b"x = 1\n").decode()},
+        "graphql": review.GitHubError("gh api graphql", answer),
+        "pulls/1": pull_request,
+    })
+    monkeypatch.setattr(review, "gh", github)
+
+    with pytest.raises(review.GitHubError):
+        review.publish("org/repo", "1", entry(pull_request, "repair", [{"path": "parser.py", "before": "x = 1", "after": "x = 2"}]), True)
+
+    assert not any("comments" in " ".join(call["args"]) for call in github.calls)
+
+
+def test_a_marker_quoted_inside_the_edits_holds_nothing(monkeypatch):
+    monkeypatch.setenv("REVIEWER_APP", "final-quality")
+    later = "c" * 40
+    body = review.unapplied_repair_body("Fix.", [{"path": "a.py", "before": "x", "after": review.unapplied_marker(later)}], "refused")
+    row = {"user": {"type": "Bot", "login": "final-quality[bot]"}, "body": body + "\n" + review.unapplied_marker("a" * 40)}
+    monkeypatch.setattr(review, "gh", FakeGitHub({"issues/1/comments?": [row]}))
+
+    assert review.awaiting_author("org/repo", 1, later, comments=1) is False
+    assert review.awaiting_author("org/repo", 1, "a" * 40, comments=1) is True
+
+
 def test_the_unapplied_repair_comment_stays_within_githubs_limit():
     edits = [{"path": f"f{n}.py", "before": "a" * 7_000, "after": "b" * 7_000} for n in range(8)]
 
@@ -1099,7 +1129,7 @@ def test_sweep_starts_reviews_only_for_idle_undecided_prs(monkeypatch, github_en
                 "base": {"ref": "main", "repo": {"default_branch": "main"}}}
 
     def held(number, login):  # newest comment: an uncommittable repair for this PR's current head
-        return [{"user": {"type": "Bot", "login": login}, "body": review.unapplied_marker(f"{number}" * 40)}]
+        return [{"user": {"type": "Bot", "login": login}, "body": "edits\n" + review.unapplied_marker(f"{number}" * 40)}]
 
     monkeypatch.setenv("REVIEWER_APP", "final-quality")
     github = FakeGitHub({

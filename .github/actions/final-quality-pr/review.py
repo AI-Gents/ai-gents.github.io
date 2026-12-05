@@ -81,8 +81,7 @@ def gh(*args, token=None, payload=None, attempts=4):
         if result.returncode == 0:
             return json.loads(result.stdout) if result.stdout.strip() else {}
         output = (result.stdout + result.stderr)[-2000:]
-        transient = re.search(r"HTTP 5\d\d|HTTP 429|rate limit|timed? ?out|connection reset|EOF", output, re.I)
-        if not transient or attempt == attempts - 1:
+        if not transient(output) or attempt == attempts - 1:
             raise GitHubError(f"gh {args[0]} {args[1] if len(args) > 1 else ''} failed", output)
         delay = 15 * (attempt + 1)
         if re.search(r"rate limit", output, re.I):
@@ -90,6 +89,11 @@ def gh(*args, token=None, payload=None, attempts=4):
         print(f"GitHub answered: {output.strip()[-300:]}; retrying in {delay}s", file=sys.stderr)
         time.sleep(delay)
     raise AssertionError("unreachable")
+
+
+def transient(output):
+    """GitHub's answer says the call may succeed if retried later (outage, rate limit, network)."""
+    return bool(re.search(r"HTTP 5\d\d|HTTP 429|rate limit|timed? ?out|connection reset|EOF", output, re.I))
 
 
 def rate_limit_wait(env, resource, cap=RATE_LIMIT_MAX_WAIT):
@@ -918,8 +922,9 @@ def awaiting_author(repo, number, head, comments=None, token=None):
         return False
     user = latest[0].get("user") or {}
     # Only this reviewer's App posts as `<slug>[bot]`; a person or another App quoting the marker holds nothing.
+    # The marker must be the comment's last line: quoted edit text can contain a marker for another head.
     return (user.get("type") == "Bot" and user.get("login") == f"{app}[bot]"
-            and unapplied_marker(head) in (latest[0].get("body") or ""))
+            and (latest[0].get("body") or "").endswith("\n" + unapplied_marker(head)))
 
 
 def unapplied_repair_body(reason, edits, cause):
@@ -987,6 +992,8 @@ def publish(repo, number, entry, apply):
         try:
             commit = commit_repair(gh, repo, number, pr, decision["edits"], reason, token)
         except (ValueError, GitHubError) as exc:
+            if isinstance(exc, GitHubError) and transient(exc.output):
+                raise  # an outage or rate limit fails the run so a later review commits the repair
             current = gh("api", api)
             if current["head"]["sha"] != entry["head"]:
                 summary("Nothing applied: new commits arrived during the review; they get their own review.")
