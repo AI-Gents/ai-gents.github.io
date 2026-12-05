@@ -87,6 +87,36 @@ class FakeGitHub:
 # ---------------------------------------------------------------- live state
 
 
+def test_every_check_page_is_read(monkeypatch, pull_request):
+    def node(n, conclusion="SUCCESS"):
+        return {"__typename": "CheckRun", "databaseId": n, "name": f"job {n}", "status": "COMPLETED",
+                "conclusion": conclusion, "checkSuite": {"app": {"slug": "github-actions"},
+                                                         "workflowRun": {"workflow": {"name": "CI"}}}}
+
+    def graph(*args):
+        later = any(str(arg).startswith("after=") for arg in args)
+        nodes = [node(100 + n) for n in range(30)] + [node(130, "FAILURE")] if later else [node(n) for n in range(100)]
+        return {"data": {"repository": {"pullRequest": {
+            "headRefOid": pull_request["head"]["sha"], "mergeable": "MERGEABLE", "latestReviews": {"nodes": []},
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
+                "pageInfo": {"hasNextPage": not later, "endCursor": "c1"}, "nodes": nodes}}}}]}}}}}
+
+    monkeypatch.setattr(review, "gh", FakeGitHub({"graphql": graph, "pulls/1": pull_request}))
+
+    _, status = review.pr_state("org/repo", "1")
+
+    assert len(status["checks"]) == 131
+    assert [row["name"] for row in status["checks"] if row["state"] == "FAILURE"] == ["job 130"]
+
+
+def test_review_refuses_to_decide_without_the_owner_read_token(monkeypatch):
+    monkeypatch.delenv("ORG_READ_TOKEN", raising=False)
+    monkeypatch.setattr(review, "repository_tools", lambda head, base: [])
+
+    with pytest.raises(RuntimeError, match="other repositories"):
+        review.decide({"head": "a" * 40, "base": "b" * 40, "evidence": "{}", "blocked": {}})
+
+
 def test_reviewer_ignores_its_own_jobs_when_waiting_for_checks(monkeypatch, pull_request):
     monkeypatch.setattr(review, "REVIEWER_WORKFLOW", "Final quality PR")
     graph = {"data": {"repository": {"pullRequest": {

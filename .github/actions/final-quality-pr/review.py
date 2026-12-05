@@ -83,14 +83,14 @@ def endpoint(repo, number):
 
 
 PR_STATE_QUERY = """
-query($owner: String!, $repo: String!, $number: Int!) {
+query($owner: String!, $repo: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
       headRefOid
       mergeable
       latestReviews(first: 30) { nodes { state body } }
-      commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) {
-        pageInfo { hasNextPage }
+      commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
         nodes {
           __typename
           ... on CheckRun { databaseId name status conclusion
@@ -102,6 +102,28 @@ query($owner: String!, $repo: String!, $number: Int!) {
   }
 }
 """
+
+
+def state_pages(owner, name, number):
+    """The PR state and every check context of its head, read 100 at a time.
+
+    A head that moves between pages is reported as headRefOid None, so the caller reads again."""
+    first, contexts, after = None, [], []
+    while True:
+        data = gh("api", "graphql", "-f", f"query={PR_STATE_QUERY}", "-f", f"owner={owner}",
+                  "-f", f"repo={name}", "-F", f"number={number}", *after)["data"]["repository"]["pullRequest"]
+        first = first or data
+        if data["headRefOid"] != first["headRefOid"]:
+            return dict(first, headRefOid=None), []
+        commits = data["commits"]["nodes"]
+        rollup = commits[0]["commit"]["statusCheckRollup"] if commits else None
+        if not rollup:
+            return first, contexts
+        contexts += rollup["contexts"]["nodes"]
+        page = rollup["contexts"]["pageInfo"]
+        if not page["hasNextPage"]:
+            return first, contexts
+        after = ["-f", f"after={page['endCursor']}"]
 
 
 def iso_age(stamp):
@@ -137,19 +159,13 @@ def pr_state(repo, number):
         status = {"checks": [], "mergeable": "UNKNOWN", "reviews": []}
         if pr["state"] != "open":
             return pr, status
-        data = gh("api", "graphql", "-f", f"query={PR_STATE_QUERY}", "-f", f"owner={owner}",
-                  "-f", f"repo={name}", "-F", f"number={number}")["data"]["repository"]["pullRequest"]
+        data, contexts = state_pages(owner, name, number)
         if data["headRefOid"] == pr["head"]["sha"]:
             break
         time.sleep(5)
     else:
         raise RuntimeError("The PR head kept changing while its state was read.")
-    commits = data["commits"]["nodes"]
-    rollup = commits[0]["commit"]["statusCheckRollup"] if commits else None
-    contexts = rollup["contexts"] if rollup else {"nodes": [], "pageInfo": {"hasNextPage": False}}
-    if contexts["pageInfo"]["hasNextPage"]:
-        raise RuntimeError("The PR has more than 100 checks.")
-    rows = [check_row(node) for node in contexts["nodes"]]
+    rows = [check_row(node) for node in contexts]
     status["checks"] = [row for row in rows if row.get("workflow") != REVIEWER_WORKFLOW]
     status["mergeable"] = data["mergeable"]
     status["reviews"] = [{"state": row["state"], "body": (row["body"] or "")[:800]}
@@ -568,8 +584,9 @@ def decide(saved, model=run_model):
     if model is run_model:
         tools = repository_tools(saved["head"], saved["base"])
         org_token = os.environ.pop("ORG_READ_TOKEN", "")
-        if org_token:
-            tools += organization_tools(os.environ["GITHUB_REPOSITORY"], org_token)
+        if not org_token:
+            raise RuntimeError("No read token for the owner's other repositories; refusing to decide without them.")
+        tools += organization_tools(os.environ["GITHUB_REPOSITORY"], org_token)
     problem = ""
     for attempt in range(DECISION_ATTEMPTS):
         prompt = text if not problem else (

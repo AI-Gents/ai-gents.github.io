@@ -49,9 +49,9 @@ runs:
     # Minted before any third-party runtime is installed, so no installed code ever runs
     # while the App private key is present in this job.
     - name: Mint a read-only token for companion repositories
-      if: steps.snapshot.outputs.pr != '' && inputs.app-private-key != ''
+      # Required: a review without the owner's other repositories must fail, never decide blind.
+      if: steps.snapshot.outputs.pr != ''
       id: org-read
-      continue-on-error: true
       uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
       with:
         client-id: ${{ inputs.app-client-id }}
