@@ -112,6 +112,27 @@ def test_reviewer_ignores_its_own_jobs_when_waiting_for_checks(monkeypatch, pull
     assert review.failed_checks(status)[0]["job"] == 2
 
 
+def test_a_check_stuck_for_hours_blocks_merge_instead_of_deferring_forever(pull_request, status):
+    from datetime import datetime, timedelta, timezone
+
+    def queued(age):
+        stamp = (datetime.now(timezone.utc) - age).isoformat().replace("+00:00", "Z")
+        return review.check_row({"__typename": "CheckRun", "databaseId": 7, "name": "e2e", "status": "QUEUED",
+                                 "conclusion": None, "checkSuite": {"createdAt": stamp, "app": {"slug": "github-actions"},
+                                                                    "workflowRun": {"workflow": {"name": "CI"}}}})
+
+    assert review.pending_checks({"checks": [queued(timedelta(minutes=10))]}) == ["e2e"]
+    stuck = queued(timedelta(hours=4))
+    status["checks"].append(stuck)
+    assert review.pending_checks(status) == [] and stuck["job"] is None  # never rerun or log-read
+    assert review.decision_rules(pull_request, status, "org/repo", "1", "Fix")["merge"] == "failed checks: e2e"
+
+
+def test_unknown_mergeability_blocks_merge(pull_request, status):
+    status["mergeable"] = "UNKNOWN"
+    assert "not computed" in review.decision_rules(pull_request, status, "org/repo", "1", "Fix")["merge"]
+
+
 def test_snapshot_defers_while_checks_run(monkeypatch, pull_request, status):
     status["checks"].append(check("tests", "IN_PROGRESS", done=False))
     monkeypatch.setattr(review, "CHECK_WAIT", 0)

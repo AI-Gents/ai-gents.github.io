@@ -19,6 +19,7 @@ from repair import apply_edits, collect_edits, commit_repair, protected_path, re
 REVIEW_MODEL = "gpt-5.6-sol"
 REVIEWER_WORKFLOW = os.environ.get("REVIEW_WORKFLOW_NAME") or "Final quality PR"
 CHECK_WAIT = 240
+STALE_CHECK_SECONDS = 3 * 3600
 MAX_DIFF = 110_000
 MAX_DESCRIPTION = 8_000
 MAX_LOG = 5_000
@@ -93,8 +94,8 @@ query($owner: String!, $repo: String!, $number: Int!) {
         nodes {
           __typename
           ... on CheckRun { databaseId name status conclusion
-                            checkSuite { app { slug } workflowRun { workflow { name } } } }
-          ... on StatusContext { context state }
+                            checkSuite { createdAt app { slug } workflowRun { workflow { name } } } }
+          ... on StatusContext { context state createdAt }
         }
       } } } } }
     }
@@ -103,17 +104,29 @@ query($owner: String!, $repo: String!, $number: Int!) {
 """
 
 
+def iso_age(stamp):
+    from datetime import datetime, timezone
+    return (datetime.now(timezone.utc) - datetime.fromisoformat(stamp.replace("Z", "+00:00"))).total_seconds()
+
+
 def check_row(node):
+    """One check; a check still pending after STALE_CHECK_SECONDS counts as finished with state STALE."""
     if node["__typename"] == "StatusContext":
         state = node["state"]
-        return {"name": node["context"], "done": state not in {"PENDING", "EXPECTED"},
-                "state": "SUCCESS" if state == "SUCCESS" else state}
-    suite = node.get("checkSuite") or {}
-    workflow = ((suite.get("workflowRun") or {}).get("workflow") or {}).get("name")
-    done = node["status"] == "COMPLETED"
-    return {"name": node["name"], "done": done, "state": (node["conclusion"] or "FAILURE") if done else node["status"],
-            "job": node["databaseId"] if (suite.get("app") or {}).get("slug") == "github-actions" else None,
-            "workflow": workflow}
+        row = {"name": node["context"], "done": state not in {"PENDING", "EXPECTED"},
+               "state": "SUCCESS" if state == "SUCCESS" else state, "since": node.get("createdAt")}
+    else:
+        suite = node.get("checkSuite") or {}
+        done = node["status"] == "COMPLETED"
+        row = {"name": node["name"], "done": done,
+               "state": (node["conclusion"] or "FAILURE") if done else node["status"],
+               "job": node["databaseId"] if (suite.get("app") or {}).get("slug") == "github-actions" else None,
+               "workflow": ((suite.get("workflowRun") or {}).get("workflow") or {}).get("name"),
+               "since": suite.get("createdAt")}
+    if not row["done"] and row["since"] and iso_age(row["since"]) > STALE_CHECK_SECONDS:
+        row.update(done=True, state="STALE", job=None)  # never rerun or read logs of a stuck job
+    del row["since"]
+    return row
 
 
 def pr_state(repo, number):
@@ -229,7 +242,7 @@ def fingerprint(pr, status):
     """Everything a decision was judged on that can change without a new head commit."""
     return hashlib.sha256(compact({
         "title": pr["title"], "body": pr["body"] or "", "draft": pr["draft"], "base": pr["base"]["ref"],
-        "main": pr["base"]["sha"], "checks": sorted(f"{row['name']}: {row['state']}" for row in status["checks"]),
+        "main": pr["base"]["sha"], "mergeable": status["mergeable"], "checks": sorted(f"{row['name']}: {row['state']}" for row in status["checks"]),
         "reviews": status["reviews"]}).encode()).hexdigest()[:16]
 
 
@@ -241,6 +254,8 @@ def decision_rules(pr, status, repo, number, head_commit_message):
         blocked["merge"] = "failed checks: " + ", ".join(sorted(set(failures)))
     elif status["mergeable"] == "CONFLICTING":
         blocked["merge"] = "the branch conflicts with main"
+    elif status["mergeable"] != "MERGEABLE":
+        blocked["merge"] = "GitHub has not computed whether the branch merges cleanly"
     elif not status["checks"]:
         blocked["merge"] = "no check ran on this head; a new commit (a repair) runs them"
     actor = os.environ.get("GITHUB_ACTOR", "")
@@ -614,11 +629,6 @@ def publish(repo, number, entry, apply):
 # ---------------------------------------------------------------- sweep
 
 SWEEP_IDLE_SECONDS = 40 * 60
-
-
-def iso_age(stamp):
-    from datetime import datetime, timezone
-    return (datetime.now(timezone.utc) - datetime.fromisoformat(stamp.replace("Z", "+00:00"))).total_seconds()
 
 
 def sweep(token):
