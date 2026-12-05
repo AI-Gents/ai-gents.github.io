@@ -20,7 +20,7 @@ One JSON object:
 
 - `read_file(path, revision, first_line)`: 150 numbered lines of a file at `head` (the PR) or `base` (main where the PR branched).
 - `search(text, path, revision)`: fixed-string search under a path.
-- `file_diff(path)`: the PR's full diff for one file.
+- `file_diff(path, first_line)`: the PR's diff for one file, 300 numbered lines at a time; follow its continuation hint to read the rest.
 - `org_read_file(repository, path, first_line)`: 150 numbered lines of a file on the default branch of another repository of the same owner (when available).
 - `org_pull_requests(text)`: open, merged and closed PRs across the owner's repositories matching a search (when available).
 

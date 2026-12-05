@@ -1,6 +1,7 @@
 import asyncio
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -281,6 +282,17 @@ def test_tools_read_reviewed_revisions_not_the_checkout(repository):
     assert invoke(search, text="strip", path=".") == "parser.py:2:    return text.strip()"
     assert "+    return text.strip()" in invoke(file_diff, path="parser.py")
     assert "relative" in invoke(read_file, path="../etc/passwd")
+
+    # A large file diff is read in full by following the continuation hints to its last line.
+    seen, first_line = [], 1
+    while True:
+        page = invoke(file_diff, path="big.txt", first_line=first_line)
+        seen += [line for line in page.splitlines() if line.endswith(": +x")]
+        hint = re.search(r"continue with first_line=(\d+)", page)
+        if not hint:
+            break
+        first_line = int(hint.group(1))
+    assert len(seen) == 5000
     assert "does not exist" in invoke(read_file, path="missing.py")
 
 
@@ -561,6 +573,13 @@ def test_workflow_run_resolves_same_repo_and_fork_prs(monkeypatch, tmp_path):
     monkeypatch.setattr(review, "gh", FakeGitHub({"pulls": [{"number": 30, "head": {"sha": "f" * 40}},
                                                            {"number": 31, "head": {"sha": "e" * 40}}]}))
     assert review.resolve_pr("org/repo") == "30"
+
+
+def test_sweep_listings_read_every_page(monkeypatch):
+    pages = {1: [{"n": n} for n in range(100)], 2: [{"n": n} for n in range(100, 200)], 3: [{"n": 200}]}
+    monkeypatch.setattr(review, "gh", lambda _api, path, token=None: pages[int(path.rsplit("page=", 1)[1])])
+
+    assert len(review.listing("repos/org/a/pulls?state=open", "t")) == 201
 
 
 def test_sweep_starts_reviews_only_for_idle_undecided_prs(monkeypatch, github_env):

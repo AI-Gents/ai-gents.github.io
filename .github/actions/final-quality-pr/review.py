@@ -446,16 +446,23 @@ def repository_tools(head, base):
             process.kill()
         return limited(output.replace(revisions[revision].encode() + b":", b"")).rstrip() or "No match."
 
-    def file_diff(path: str) -> str:
-        """Show the PR's full diff for one file (use it for files listed in diff_omitted_files)."""
+    def file_diff(path: str, first_line: int = 1) -> str:
+        """Show the PR's diff for one file, 300 numbered diff lines from first_line; call again with the next first_line until the end."""
         clean = safe_path(path)
-        if clean is None:
-            return "Supply a relative path."
+        if clean is None or not 1 <= first_line <= 1_000_000:
+            return "Supply a relative path and a positive line."
         try:
-            return limited(git("diff", "--no-color", "-U6", base, head, "--", f":(literal){clean}",
-                               binary=True, timeout=30)) or "No change to that file."
+            lines = git("diff", "--no-color", "-U6", base, head, "--", f":(literal){clean}",
+                        binary=True, timeout=30).splitlines(keepends=True)
         except (subprocess.SubprocessError, OSError):
             return "The diff is unavailable."
+        if not lines:
+            return "No change to that file."
+        chunk = lines[first_line - 1:first_line + 299]
+        text = limited(b"".join(str(index).encode() + b": " + line for index, line in enumerate(chunk, first_line)))
+        end = first_line + len(chunk) - 1
+        more = f"; continue with first_line={end + 1}" if end < len(lines) else ""
+        return f"{text}\n[diff lines {first_line}-{end} of {len(lines)}{more}]" if chunk else "No lines at that position."
 
     return [function_tool(read_file), function_tool(search), function_tool(file_diff)]
 
@@ -678,6 +685,18 @@ SWEEP_IDLE_SECONDS = 40 * 60
 STALE_RUN_SECONDS = 2 * 3600  # longer than the review (50 min) and publish (10 min) job timeouts
 
 
+def listing(path, token, key=None, pages=30):
+    """Every item of a paginated GitHub listing (100 per page, at most `pages` pages)."""
+    rows = []
+    for page in range(1, pages + 1):
+        data = gh("api", f"{path}&per_page=100&page={page}", token=token)
+        batch = data[key] if key else data
+        rows += batch
+        if len(batch) < 100:
+            break
+    return rows
+
+
 def sweep(token):
     """Start a review for every open, ready PR that has been idle without a decision."""
     repos = []
@@ -694,7 +713,7 @@ def sweep(token):
             workflow = gh("api", f"repos/{repo}/actions/workflows/pr-review.yml", token=token)
         except GitHubError:
             continue
-        pulls = gh("api", f"repos/{repo}/pulls?state=open&per_page=100", token=token)
+        pulls = listing(f"repos/{repo}/pulls?state=open", token)
         default = pulls[0]["base"]["repo"]["default_branch"] if pulls else ""
         idle = [row for row in pulls if not row["draft"] and row["base"]["ref"] == default
                 and iso_age(row["updated_at"]) > SWEEP_IDLE_SECONDS]
@@ -702,9 +721,8 @@ def sweep(token):
             continue
         active = set()
         for state in ("queued", "in_progress", "waiting", "pending"):
-            runs = gh("api", f"repos/{repo}/actions/workflows/{workflow['id']}/runs?status={state}&per_page=100",
-                      token=token)
-            for run in runs["workflow_runs"]:
+            for run in listing(f"repos/{repo}/actions/workflows/{workflow['id']}/runs?status={state}", token,
+                               key="workflow_runs"):
                 numbers = set(re.findall(r"\b(\d+)\b", run["display_title"]))
                 if iso_age(run["created_at"]) < STALE_RUN_SECONDS:
                     active |= numbers
