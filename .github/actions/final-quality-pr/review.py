@@ -24,8 +24,7 @@ MAX_DIFF = 110_000
 MAX_DESCRIPTION = 30_000
 MAX_MAIN_FILES = 100
 MAX_LOG = 5_000
-MAX_LOG_TOTAL = 15_000  # shared by every failed check; each gets at least MIN_LOG
-MIN_LOG = 800
+MAX_LOG_TOTAL = 15_000  # shared equally by every failed check's tail
 MAX_REASON = 1_200
 MAX_SOURCE_BYTES = 16_000
 DECISION_ATTEMPTS = 2
@@ -95,8 +94,8 @@ query($owner: String!, $repo: String!, $number: Int!, $after: String) {
         pageInfo { hasNextPage endCursor }
         nodes {
           __typename
-          ... on CheckRun { databaseId name status conclusion
-                            checkSuite { createdAt app { slug } workflowRun { workflow { name } } } }
+          ... on CheckRun { databaseId name status conclusion startedAt
+                            checkSuite { updatedAt app { slug } workflowRun { workflow { name } } } }
           ... on StatusContext { context state createdAt }
         }
       } } } } }
@@ -146,7 +145,8 @@ def check_row(node):
                "state": (node["conclusion"] or "FAILURE") if done else node["status"],
                "job": node["databaseId"] if (suite.get("app") or {}).get("slug") == "github-actions" else None,
                "workflow": ((suite.get("workflowRun") or {}).get("workflow") or {}).get("name"),
-               "since": suite.get("createdAt")}
+               # A rerun keeps its old suite; the suite's last update or this attempt's start dates it.
+               "since": max(filter(None, (node.get("startedAt"), suite.get("updatedAt"))), default=None)}
     if not row["done"] and row["since"] and iso_age(row["since"]) > STALE_CHECK_SECONDS:
         row.update(done=True, state="STALE", job=None)  # never rerun or read logs of a stuck job
     del row["since"]
@@ -235,7 +235,7 @@ def rerun_flaky(repo, status):
 def failure_logs(repo, status):
     """The end of every failed check's log; the tails share MAX_LOG_TOTAL."""
     logs, failed = [], failed_checks(status)
-    tail = max(MIN_LOG, min(MAX_LOG, MAX_LOG_TOTAL // max(1, len(failed))))
+    tail = min(MAX_LOG, MAX_LOG_TOTAL // max(1, len(failed)))
     for row in failed:
         text = ""
         if row.get("job"):

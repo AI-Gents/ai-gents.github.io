@@ -12,7 +12,7 @@
 
 ## Rules enforced in code
 
-- `merge` is not allowed with failed checks (a check pending longer than `STALE_CHECK_SECONDS` counts as failed `STALE`, so a stuck check ends in a decision instead of deferring forever), a conflicting branch or mergeability GitHub has not computed, no check on the head, or an author whose repository permission (`collaborators/{login}/permission`) is below write, unless a person with write access dispatched the review.
+- `merge` is not allowed with failed checks (a check pending longer than `STALE_CHECK_SECONDS` since its current attempt started or its suite last changed counts as failed `STALE`, so a stuck check ends in a decision instead of deferring forever), a conflicting branch or mergeability GitHub has not computed, no check on the head, or an author whose repository permission (`collaborators/{login}/permission`) is below write, unless a person with write access dispatched the review.
 - `repair` is not allowed for forks, conflicting branches, or a head that is already a repair. Repairs never edit `.github/`, `AGENTS.md` or `CODEOWNERS`.
 - Drafts and PRs not targeting the default branch are skipped.
 - Manual dispatches preview only unless `apply` is set.

@@ -135,7 +135,7 @@ def test_every_failed_check_gets_a_log_tail_within_one_budget(monkeypatch, statu
 
     assert [row["check"] for row in logs] == [f"job {n}" for n in range(1, 41)]
     assert all(row["log_tail"].endswith("FAILED: the real cause") for row in logs)
-    assert sum(len(row["log_tail"]) for row in logs) <= 40 * review.MIN_LOG
+    assert sum(len(row["log_tail"]) for row in logs) <= review.MAX_LOG_TOTAL
 
 
 def test_reviewer_ignores_its_own_jobs_when_waiting_for_checks(monkeypatch, pull_request):
@@ -167,13 +167,18 @@ def test_reviewer_ignores_its_own_jobs_when_waiting_for_checks(monkeypatch, pull
 def test_a_check_stuck_for_hours_blocks_merge_instead_of_deferring_forever(pull_request, status):
     from datetime import datetime, timedelta, timezone
 
-    def queued(age):
-        stamp = (datetime.now(timezone.utc) - age).isoformat().replace("+00:00", "Z")
+    def ago(age):
+        return (datetime.now(timezone.utc) - age).isoformat().replace("+00:00", "Z")
+
+    def queued(age, started=None):
         return review.check_row({"__typename": "CheckRun", "databaseId": 7, "name": "e2e", "status": "QUEUED",
-                                 "conclusion": None, "checkSuite": {"createdAt": stamp, "app": {"slug": "github-actions"},
-                                                                    "workflowRun": {"workflow": {"name": "CI"}}}})
+                                 "conclusion": None, "startedAt": started,
+                                 "checkSuite": {"updatedAt": ago(age), "app": {"slug": "github-actions"},
+                                                "workflowRun": {"workflow": {"name": "CI"}}}})
 
     assert review.pending_checks({"checks": [queued(timedelta(minutes=10))]}) == ["e2e"]
+    # A rerun started minutes ago in a suite last touched hours ago is still running, not stuck.
+    assert review.pending_checks({"checks": [queued(timedelta(hours=5), ago(timedelta(minutes=2)))]}) == ["e2e"]
     stuck = queued(timedelta(hours=4))
     status["checks"].append(stuck)
     assert review.pending_checks(status) == [] and stuck["job"] is None  # never rerun or log-read
