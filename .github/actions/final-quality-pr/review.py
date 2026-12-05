@@ -592,11 +592,24 @@ def requeue(repo, number):
        payload={"ref": branch, "inputs": {"pr": str(number), "apply": "true", "attempt": str(attempt + 1)}})
 
 
-def close_pr(repo, number, reason, token):
-    body = f"Final quality review closed this PR: {reason}\n\nPush a fix and reopen the PR to get a new review."
-    gh("api", f"repos/{repo}/issues/{number}/comments", "-f", f"body={body.replace('@', '@' + chr(0x200b))}",
-       token=token)
-    gh("api", "--method", "PATCH", endpoint(repo, number), "-f", "state=closed", token=token)
+def close_pr(repo, number, reason, head, token):
+    """Explain once, then close; returns False when the PR moved to a new head first."""
+    body = (f"Final quality review closed this PR: {reason}\n\nPush a fix and reopen the PR to get a new review."
+            .replace("@", "@" + chr(0x200b)))
+    pr = gh("api", endpoint(repo, number))
+    if pr["head"]["sha"] != head:
+        return False
+    latest = newest(f"repos/{repo}/issues/{number}/comments", pr.get("comments", 0), count=1)
+    comment = None
+    if not latest or latest[0]["body"] != body:  # a retried close does not post the reason twice
+        comment = gh("api", f"repos/{repo}/issues/{number}/comments", "-f", f"body={body}", token=token)
+    try:
+        gh("api", "--method", "PATCH", endpoint(repo, number), "-f", "state=closed", token=token)
+    except GitHubError:
+        if comment:  # never leave a "closed" explanation on an open PR
+            gh("api", "--method", "DELETE", f"repos/{repo}/issues/comments/{comment['id']}", token=token)
+        raise
+    return True
 
 
 def publish(repo, number, entry, apply):
@@ -624,7 +637,9 @@ def publish(repo, number, entry, apply):
         return
     api = endpoint(repo, number)
     if action == "close":
-        close_pr(repo, number, reason, token)
+        if not close_pr(repo, number, reason, entry["head"], token):
+            summary("Nothing applied: new commits arrived during the review; they get their own review.")
+            return
     elif action == "repair":
         try:
             commit = commit_repair(gh, repo, number, pr, decision["edits"], reason, token)
@@ -660,6 +675,7 @@ def publish(repo, number, entry, apply):
 # ---------------------------------------------------------------- sweep
 
 SWEEP_IDLE_SECONDS = 40 * 60
+STALE_RUN_SECONDS = 2 * 3600  # longer than the review (50 min) and publish (10 min) job timeouts
 
 
 def sweep(token):
@@ -688,7 +704,13 @@ def sweep(token):
         for state in ("queued", "in_progress", "waiting", "pending"):
             runs = gh("api", f"repos/{repo}/actions/workflows/{workflow['id']}/runs?status={state}&per_page=100",
                       token=token)
-            active |= set(re.findall(r"\b(\d+)\b", " ".join(run["display_title"] for run in runs["workflow_runs"])))
+            for run in runs["workflow_runs"]:
+                numbers = set(re.findall(r"\b(\d+)\b", run["display_title"]))
+                if iso_age(run["created_at"]) < STALE_RUN_SECONDS:
+                    active |= numbers
+                elif numbers & {str(row["number"]) for row in idle}:
+                    # A review that never started or hung past every job timeout is replaced.
+                    gh("api", "--method", "POST", f"repos/{repo}/actions/runs/{run['id']}/cancel", token=token)
         for row in idle:
             if str(row["number"]) in active:
                 continue

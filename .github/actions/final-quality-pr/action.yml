@@ -90,6 +90,9 @@ runs:
         private-key: ${{ inputs.app-private-key }}
         owner: ${{ github.repository_owner }}
         repositories: ${{ github.event.repository.name }}
+        permission-contents: write
+        permission-pull-requests: write
+        permission-workflows: write
     - name: Mint the sweep App token
       if: inputs.phase == 'sweep'
       id: sweep-app

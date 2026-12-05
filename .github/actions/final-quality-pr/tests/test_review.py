@@ -342,15 +342,51 @@ def test_merge_pins_the_reviewed_head_and_records_the_reason_without_a_comment(
 
 def test_close_explains_once_then_closes(monkeypatch, github_env, pull_request, status):
     monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
-    github = FakeGitHub({"issues/1/comments": {}, "--method PATCH": {},
-                         "pulls/1": {"state": "closed", "merged": False}})
+    closed = {"state": "closed", "merged": False}
+    github = FakeGitHub({"issues/1/comments?": [], "issues/1/comments": {"id": 5}, "--method PATCH": {},
+                         "pulls/1": lambda *_: closed if any("PATCH" in c["args"] for c in github.calls) else pull_request})
     monkeypatch.setattr(review, "gh", github)
 
     review.publish("org/repo", "1", entry(pull_request, "close"), True)
 
-    comment, close = github.calls[0], github.calls[1]
+    comment, close = [call for call in github.calls if "-f" in call["args"]]
     assert "body=Final quality review closed this PR: Verified in parser.py." in comment["args"][-1]
     assert close["args"][-2:] == ("-f", "state=closed") and close["token"] == "app-token"
+
+
+def test_a_retried_close_does_not_repeat_its_comment_and_a_failed_close_removes_it(
+        monkeypatch, github_env, pull_request, status):
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    body = "Final quality review closed this PR: Verified in parser.py.\n\nPush a fix and reopen the PR to get a new review."
+    github = FakeGitHub({"issues/1/comments?": [{"body": body}], "--method PATCH": {},
+                         "pulls/1": lambda *_: ({"state": "closed", "merged": False}
+                                                if any("PATCH" in c["args"] for c in github.calls) else pull_request)})
+    monkeypatch.setattr(review, "gh", github)
+
+    review.publish("org/repo", "1", entry(pull_request, "close"), True)
+
+    assert not any(call["args"][1].endswith("issues/1/comments") for call in github.calls if len(call["args"]) > 1)
+
+    github = FakeGitHub({"issues/1/comments?": [], "issues/1/comments": {"id": 5},
+                         "--method PATCH": review.GitHubError("gh", "HTTP 500"), "--method DELETE": {},
+                         "pulls/1": pull_request})
+    monkeypatch.setattr(review, "gh", github)
+
+    with pytest.raises(review.GitHubError):
+        review.publish("org/repo", "1", entry(pull_request, "close"), True)
+
+    assert github.calls[-1]["args"][:4] == ("api", "--method", "DELETE", "repos/org/repo/issues/comments/5")
+
+
+def test_close_stops_when_a_push_lands_just_before_it(monkeypatch, github_env, pull_request, status):
+    reviewed = entry(pull_request, "close")
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    github = FakeGitHub({"pulls/1": dict(pull_request, head=dict(pull_request["head"], sha="c" * 40))})
+    monkeypatch.setattr(review, "gh", github)
+
+    review.publish("org/repo", "1", reviewed, True)
+
+    assert len(github.calls) == 1 and "new commits arrived" in github_env.read_text()
 
 
 def test_new_commits_during_review_are_left_to_their_own_review(monkeypatch, github_env, pull_request, status):
@@ -540,7 +576,10 @@ def test_sweep_starts_reviews_only_for_idle_undecided_prs(monkeypatch, github_en
         "org/b/actions/workflows/pr-review.yml": review.GitHubError("workflow", "HTTP 404"),
         "org/a/actions/workflows/pr-review.yml": {"id": 77},
         "org/a/pulls": [pr(1), pr(2, draft=True), pr(3, updated=fresh), pr(4), pr(5)],
-        "status=in_progress": {"workflow_runs": [{"display_title": "Final quality review 4"}]},
+        "status=in_progress": {"workflow_runs": [{"id": 70, "display_title": "Final quality review 4",
+                                                  "created_at": fresh}]},
+        "status=queued": {"workflow_runs": [{"id": 71, "display_title": "Final quality review 5", "created_at": old}]},
+        "runs/71/cancel": {},
         "status=": {"workflow_runs": []},
         "dispatches": {},
     })
@@ -549,7 +588,8 @@ def test_sweep_starts_reviews_only_for_idle_undecided_prs(monkeypatch, github_en
     review.sweep("app-token")
 
     started = [call["payload"]["inputs"]["pr"] for call in github.calls if call["payload"]]
-    assert started == ["1", "5"]
+    assert started == ["1", "5"]  # 5's queued run is hours old: cancelled and replaced
+    assert any(call["args"][-1] == "repos/org/a/actions/runs/71/cancel" for call in github.calls)
     assert "Started 2 review(s) across 2 repositories." in github_env.read_text()
 
 
