@@ -1,6 +1,7 @@
 import asyncio
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -1121,3 +1122,79 @@ def test_a_later_comment_does_not_hide_a_change_request(monkeypatch, pull_reques
 
     assert review.shown_reviews(status["reviews"]) == [
         {"state": "CHANGES_REQUESTED", "body": "Handle empty input."}, {"state": "COMMENTED", "body": "Also a nit."}]
+
+
+# ---------------------------------------------------------------- commands
+
+
+def test_the_prompt_describes_only_the_tools_offered():
+    plain = review.system_prompt({"read_file", "search", "file_diff"})
+    full = review.system_prompt({"read_file", "search", "file_diff", "run_command", "org_read_file",
+                                 "org_pull_requests"})
+
+    assert "org_" not in plain and "run_command" not in plain and "<!--" not in plain
+    assert "`org_read_file(" in full and "`run_command(" in full and "<!--" not in full
+
+
+def test_a_command_runs_as_the_sandbox_user_and_nothing_it_started_survives(monkeypatch, repository):
+    _, head = repository
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(list(argv))
+        out = b"x" * (review.MAX_COMMAND_OUTPUT + 50) + b"\n3 passed" if "pytest -q" in argv else b""
+        return subprocess.CompletedProcess(argv, 1 if out else 0, stdout=out)
+
+    monkeypatch.setattr(review.subprocess, "run", run)
+    (tool,) = review.command_tools(head, "pr-sandbox")
+
+    answer = invoke(tool, command="pytest -q")
+
+    assert answer.startswith("exit code 1\n[earlier output cut]") and answer.endswith("3 passed")
+    assert len(answer) < review.MAX_COMMAND_OUTPUT + 100
+    command = next(argv for argv in calls if "pytest -q" in argv)
+    assert command[:3] == ["sudo", "-n", "unshare"] and "pr-sandbox" in command
+    assert ["sudo", "-n", "-u", "pr-sandbox", "tar", "-x", "-C", f"{review.SANDBOX_ROOT}/work"] in calls
+    assert calls[-1] == ["sudo", "-n", "pkill", "-KILL", "-u", "pr-sandbox"]
+
+
+def test_commands_stop_at_their_time_budget(monkeypatch, repository):
+    _, head = repository
+    clock = {"now": 0.0}
+
+    def run(argv, timeout=None, **kwargs):
+        if "sleep 1000" in argv:
+            clock["now"] += timeout
+            raise subprocess.TimeoutExpired(argv, timeout, output=b"partial")
+        return subprocess.CompletedProcess(argv, 0, stdout=b"")
+
+    monkeypatch.setattr(review.subprocess, "run", run)
+    monkeypatch.setattr(review.time, "monotonic", lambda: clock["now"])
+    (tool,) = review.command_tools(head, "pr-sandbox")
+
+    assert invoke(tool, command="sleep 1000").startswith(f"stopped after {review.COMMAND_SECONDS} seconds")
+    assert invoke(tool, command="sleep 1000").startswith(
+        f"stopped after {review.COMMAND_BUDGET_SECONDS - review.COMMAND_SECONDS} seconds")
+    assert "budget" in invoke(tool, command="true")
+
+
+@pytest.mark.skipif(os.environ.get("SANDBOX_LIVE_TEST") != "1", reason="needs a disposable runner with sudo")
+def test_a_sandboxed_command_cannot_read_the_reviewers_secrets(tmp_path, monkeypatch):
+    """On a real runner: the command sees neither this process's environment nor files the runner left behind."""
+    subprocess.run(["sudo", "-n", "useradd", "--system", "--no-create-home", "pr-sandbox"], check=False)
+    subprocess.run(["sudo", "-n", "install", "-d", "-o", "pr-sandbox", "-g", "pr-sandbox", review.SANDBOX_ROOT,
+                    f"{review.SANDBOX_ROOT}/home", f"{review.SANDBOX_ROOT}/work"], check=True)
+    secret = Path(os.environ.get("RUNNER_TEMP", tmp_path)) / "secret.txt"
+    secret.write_text("runner-file-secret")
+    secret.chmod(0o644)
+    leak = Path("/tmp/leaked-secret.txt")
+    leak.write_text("tmp-file-secret")
+    monkeypatch.setenv("CODEX_ACCESS_TOKEN", "env-secret")
+    probe = (f"env; cat /proc/{os.getpid()}/environ; cat {secret}; cat {leak}; id -un; "
+             "sudo -n true && echo SUDO-WORKS; curl -s -o /dev/null -w 'net:%{http_code}' https://api.github.com")
+
+    result = subprocess.run(review.sandbox_command("pr-sandbox", probe), capture_output=True, text=True, timeout=120)
+    output = result.stdout + result.stderr
+
+    assert "env-secret" not in output and "runner-file-secret" not in output and "tmp-file-secret" not in output
+    assert "pr-sandbox" in output and "SUDO-WORKS" not in output and "net:200" in output

@@ -33,6 +33,10 @@ MAX_LOG = 5_000
 MAX_LOG_TOTAL = 15_000  # shared equally by every failed check's tail
 MAX_REASON = 1_200
 MAX_SOURCE_BYTES = 16_000
+MAX_COMMAND_OUTPUT = 8_000  # tail of a command's combined output shown to the model
+COMMAND_SECONDS = 600  # one command
+COMMAND_BUDGET_SECONDS = 900  # all commands of one review
+SANDBOX_ROOT = "/srv/pr-sandbox"
 DECISION_ATTEMPTS = 2
 CACHE_BREAKPOINT = "<!-- CHACK_PROMPT_CACHE_BREAKPOINT -->"
 ACTIONS = ("merge", "repair", "close")
@@ -628,6 +632,65 @@ def readable_repositories(repo, token, author):
     return readable[:MAX_SCOPED_REPOSITORIES]
 
 
+def sandbox_command(user, command):
+    """argv running `command` as the unprivileged sandbox user, with an empty environment and private /tmp and
+    /home, so it can read neither this process's secrets nor files the runner left behind."""
+    inner = ('mount -t tmpfs none /tmp && mount -t tmpfs none /home && cd "$0/work" && exec setpriv '
+             '--reuid="$1" --regid="$1" --clear-groups --reset-env -- '
+             'env HOME="$0/home" PATH="$2" TMPDIR=/tmp CI=true bash -lc "$3"')
+    path = "/usr/local/bin:/usr/bin:/bin:" + ":".join(
+        part for part in os.environ.get("PATH", "").split(":") if part.startswith("/opt/"))
+    return ["sudo", "-n", "unshare", "--mount", "--propagation", "private", "--", "sh", "-c", inner,
+            SANDBOX_ROOT, user, path, command]
+
+
+def command_tools(head, user):
+    """`run_command` in a scratch copy of the PR head, run by an unprivileged user that holds no secret."""
+    from agents import function_tool
+
+    state = {"ready": False, "left": COMMAND_BUDGET_SECONDS}
+
+    def prepare():
+        work = f"{SANDBOX_ROOT}/work"
+        subprocess.run(["sudo", "-n", "install", "-d", "-o", user, "-g", user, work], check=True, timeout=30)
+        archive = git("archive", "--format=tar", head, binary=True, timeout=120)
+        subprocess.run(["sudo", "-n", "-u", user, "tar", "-x", "-C", work], input=archive, check=True, timeout=120)
+        subprocess.run(sandbox_command(user, "git init -q && git add -A && git -c user.name=review "
+                                       "-c user.email=review@localhost commit -qm head"),
+                       check=True, timeout=120, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        state["ready"] = True
+
+    def run_command(command: str) -> str:
+        """Run a bash command in a scratch Git checkout of the PR head (network on, no secrets), for example to install dependencies, run tests or reproduce a defect; files you change persist between calls but are never committed. Returns the exit code and the end of the output."""
+        if not 0 < len(command) <= 4_000:
+            return "Supply a command of 1-4000 characters."
+        limit = int(min(COMMAND_SECONDS, state["left"]))
+        if limit < 1:
+            return "The command time budget of this review is spent; decide from what you have."
+        started = time.monotonic()
+        try:
+            if not state["ready"]:
+                prepare()
+            result = subprocess.run(sandbox_command(user, command), stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, timeout=limit)
+            output, ending = result.stdout, f"exit code {result.returncode}"
+        except subprocess.TimeoutExpired as exc:
+            output, ending = exc.stdout or b"", f"stopped after {limit} seconds"
+        except (subprocess.SubprocessError, OSError) as exc:
+            return f"The sandbox is unavailable: {type(exc).__name__}."
+        finally:
+            # Nothing it started survives the call: no process watches the review afterwards.
+            subprocess.run(["sudo", "-n", "pkill", "-KILL", "-u", user], timeout=30,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            state["left"] -= time.monotonic() - started
+        text = output.decode(errors="replace")
+        if len(text) > MAX_COMMAND_OUTPUT:
+            text = "[earlier output cut]\n" + text[-MAX_COMMAND_OUTPUT:]
+        return f"{ending}\n{text}".rstrip()
+
+    return [function_tool(run_command)]
+
+
 def organization_tools(repo, token):
     """Read-only access to the owner's other repositories the PR author can read (the token is restricted to
     them), for companion changes and consumers."""
@@ -686,6 +749,14 @@ def precheck_repair(head, edits):
     apply_edits(edits, load)
 
 
+def system_prompt(names):
+    """prompt.md with each `<!-- tool:NAME -->...<!-- /tool -->` block kept only when tool NAME is offered."""
+    def keep(match):
+        return match.group(2) if match.group(1) in names else ""
+    text = Path(__file__).with_name("prompt.md").read_text()
+    return re.sub(r"<!-- tool:(\w+) -->(.*?)<!-- /tool -->", keep, text, flags=re.S)
+
+
 def run_model(text, tools, attempt):
     from chack_agent import AgentConfig, Chack, ChackConfig, CredentialsConfig, LoggingConfig
     from chack_agent import ModelConfig, SessionConfig, ToolsConfig
@@ -696,14 +767,14 @@ def run_model(text, tools, attempt):
     config = ChackConfig(
         model=ModelConfig(provider="codex", api_key_type="codex", primary=REVIEW_MODEL),
         agent=AgentConfig(main_action="github_action", sub_action="pr_quality_review",
-                          max_runtime_minutes=20, require_task_steps_manager_init_first=False,
+                          max_runtime_minutes=30, require_task_steps_manager_init_first=False,
                           output_schema_json=SCHEMA, output_schema_name="pr_decision",
                           output_schema_strict=True, budget_tool_injection_enabled=False),
         session=SessionConfig(max_turns=60),
         tools=ToolsConfig(task_steps_manager_enabled=False),
         credentials=CredentialsConfig(codex_access_token=token),
         logging=LoggingConfig(level="WARNING"),
-        system_prompt=Path(__file__).with_name("prompt.md").read_text(),
+        system_prompt=system_prompt({tool.name for tool in tools}),
         env={},
     )
     run = f"{os.environ.get('GITHUB_RUN_ID', 'local')}:{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}:{attempt}"
@@ -725,6 +796,8 @@ def review_tools(saved):
     if scoped and not org_token:
         raise RuntimeError("No read token for the owner's other repositories; refusing to decide without them.")
     tools = repository_tools(saved["head"], saved["base"], saved.get("main"))
+    if os.environ.get("REVIEW_SANDBOX_USER"):
+        tools += command_tools(saved["head"], os.environ["REVIEW_SANDBOX_USER"])
     if scoped:
         tools += organization_tools(os.environ["GITHUB_REPOSITORY"], org_token)
     return tools
