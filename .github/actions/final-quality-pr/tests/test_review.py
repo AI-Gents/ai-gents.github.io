@@ -879,6 +879,27 @@ def test_sweep_starts_reviews_only_for_idle_undecided_prs(monkeypatch, github_en
     assert "Started 3 review(s) across 2 repositories." in github_env.read_text()
 
 
+def test_an_unreadable_repository_fails_the_sweep_after_the_others_are_swept(monkeypatch, github_env):
+    old = "2020-01-01T00:00:00Z"
+    github = FakeGitHub({
+        "installation/repositories": {"repositories": [
+            {"full_name": f"org/{name}", "archived": False} for name in ("denied", "none", "ok")]},
+        "org/denied/actions/workflows/pr-review.yml": review.GitHubError("workflow", "HTTP 403: rate limit exceeded"),
+        "org/none/actions/workflows/pr-review.yml": review.GitHubError("workflow", "HTTP 404: Not Found"),
+        "org/ok/actions/workflows/pr-review.yml": {"id": 77},
+        "org/ok/pulls": [{"number": 1, "draft": False, "updated_at": old,
+                          "base": {"ref": "main", "repo": {"default_branch": "main"}}}],
+        "status=": {"workflow_runs": []},
+        "dispatches": {},
+    })
+    monkeypatch.setattr(review, "gh", github)
+
+    with pytest.raises(RuntimeError, match="1 repositories could not be swept"):
+        review.sweep("app-token")
+
+    assert [call["payload"]["inputs"]["pr"] for call in github.calls if call["payload"]] == ["1"]
+
+
 def test_organization_tools_read_companion_repositories_with_the_read_token(monkeypatch):
     import base64
 

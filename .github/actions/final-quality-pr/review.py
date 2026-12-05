@@ -807,37 +807,52 @@ def sweep(token):
         if len(data["repositories"]) < 100:
             break
         page += 1
-    started = 0
+    started, failed = 0, 0
     for repo in repos:
         try:
-            workflow = gh("api", f"repos/{repo}/actions/workflows/pr-review.yml", token=token)
+            started += sweep_repository(repo, token)
         except GitHubError:
-            continue
-        pulls = listing(f"repos/{repo}/pulls?state=open", token)
-        default = pulls[0]["base"]["repo"]["default_branch"] if pulls else ""
-        idle = [row for row in pulls if not row["draft"] and row["base"]["ref"] == default
-                and iso_age(row["updated_at"]) > SWEEP_IDLE_SECONDS]
-        if not idle:
-            continue
-        active = set()
-        for state in ("requested", "queued", "in_progress", "waiting", "pending"):
-            for run in listing(f"repos/{repo}/actions/workflows/{workflow['id']}/runs?status={state}", token,
-                               key="workflow_runs"):
-                numbers = set(re.findall(r"\b(\d+)\b", run["display_title"]))
-                # A rerun keeps its run's creation time; its own attempt started at run_started_at.
-                if iso_age(max(filter(None, (run["created_at"], run.get("run_started_at"))))) < STALE_RUN_SECONDS:
-                    active |= numbers
-                elif numbers & {str(row["number"]) for row in idle}:
-                    # A review that never started or hung past every job timeout is replaced.
-                    gh("api", "--method", "POST", f"repos/{repo}/actions/runs/{run['id']}/cancel", token=token)
-        for row in idle:
-            if str(row["number"]) in active:
-                continue
-            gh("api", "--method", "POST", f"repos/{repo}/actions/workflows/{workflow['id']}/dispatches", token=token,
-               payload={"ref": default, "inputs": {"pr": str(row["number"]), "apply": "true"}})
-            started += 1
+            # One unreadable repository must not hide the others; the run still fails so it is seen and retried.
+            failed += 1
     # Only counts are printed: this log may be visible more widely than the repositories.
     summary(f"Started {started} review(s) across {len(repos)} repositories.")
+    if failed:
+        raise RuntimeError(f"{failed} repositories could not be swept.")
+
+
+def sweep_repository(repo, token):
+    """Dispatch reviews for one repository's idle PRs; returns how many started."""
+    try:
+        workflow = gh("api", f"repos/{repo}/actions/workflows/pr-review.yml", token=token)
+    except GitHubError as exc:
+        if "HTTP 404" in exc.output:  # this repository has no reviewer
+            return 0
+        raise
+    started = 0
+    pulls = listing(f"repos/{repo}/pulls?state=open", token)
+    default = pulls[0]["base"]["repo"]["default_branch"] if pulls else ""
+    idle = [row for row in pulls if not row["draft"] and row["base"]["ref"] == default
+            and iso_age(row["updated_at"]) > SWEEP_IDLE_SECONDS]
+    if not idle:
+        return 0
+    active = set()
+    for state in ("requested", "queued", "in_progress", "waiting", "pending"):
+        for run in listing(f"repos/{repo}/actions/workflows/{workflow['id']}/runs?status={state}", token,
+                           key="workflow_runs"):
+            numbers = set(re.findall(r"\b(\d+)\b", run["display_title"]))
+            # A rerun keeps its run's creation time; its own attempt started at run_started_at.
+            if iso_age(max(filter(None, (run["created_at"], run.get("run_started_at"))))) < STALE_RUN_SECONDS:
+                active |= numbers
+            elif numbers & {str(row["number"]) for row in idle}:
+                # A review that never started or hung past every job timeout is replaced.
+                gh("api", "--method", "POST", f"repos/{repo}/actions/runs/{run['id']}/cancel", token=token)
+    for row in idle:
+        if str(row["number"]) in active:
+            continue
+        gh("api", "--method", "POST", f"repos/{repo}/actions/workflows/{workflow['id']}/dispatches", token=token,
+           payload={"ref": default, "inputs": {"pr": str(row["number"]), "apply": "true"}})
+        started += 1
+    return started
 
 
 # ---------------------------------------------------------------- entry point
