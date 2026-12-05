@@ -302,7 +302,7 @@ def test_unknown_mergeability_blocks_merge(pull_request, status):
 
 def test_discussion_is_the_newest_comments_even_past_the_first_page(monkeypatch):
     pages = {1: [{"id": n} for n in range(100)], 2: [{"id": n} for n in range(100, 104)]}
-    monkeypatch.setattr(review, "gh", lambda _api, path: pages[int(path.rsplit("page=", 1)[1])])
+    monkeypatch.setattr(review, "gh", lambda _api, path, **_: pages[int(path.rsplit("page=", 1)[1])])
 
     assert [row["id"] for row in review.newest("repos/org/repo/issues/1/comments", 104)] == list(range(94, 104))
     assert [row["id"] for row in review.newest("repos/org/repo/issues/1/comments", 0)] == list(range(90, 100))
@@ -1007,22 +1007,26 @@ def test_a_push_while_the_repair_is_explained_withdraws_the_comment(monkeypatch,
     assert "new commits arrived" in github_env.read_text()
 
 
-@pytest.mark.parametrize("author, head, waits", [
-    ({"type": "Bot", "app": True}, "a" * 40, True),
-    ({"type": "Bot", "app": True}, "c" * 40, False),  # a push since the comment
-    ({"type": "User", "app": False}, "a" * 40, False),  # a person quoting the marker cannot stop reviews
+@pytest.mark.parametrize("login, kind, head, waits", [
+    ("final-quality[bot]", "Bot", "a" * 40, True),
+    ("final-quality[bot]", "Bot", "c" * 40, False),  # a push since the comment
+    ("other-app[bot]", "Bot", "a" * 40, False),  # another installed App cannot hold reviews
+    ("final-quality[bot]", "User", "a" * 40, False),  # nor a person quoting the marker
 ])
-def test_a_head_whose_repair_could_not_be_committed_waits_for_its_author(monkeypatch, pull_request, author, head, waits):
-    row = {"user": {"type": author["type"]}, "performed_via_github_app": {"slug": "r"} if author["app"] else None,
-           "body": "proposed edits\n" + review.unapplied_marker(head)}
+def test_a_head_whose_repair_could_not_be_committed_waits_for_its_author(
+        monkeypatch, pull_request, login, kind, head, waits):
+    monkeypatch.setenv("REVIEWER_APP", "final-quality")
+    row = {"user": {"type": kind, "login": login}, "body": "proposed edits\n" + review.unapplied_marker(head)}
     monkeypatch.setattr(review, "gh", FakeGitHub({"issues/1/comments?": [row]}))
-    pull_request["comments"] = 1
 
-    assert review.awaiting_author("org/repo", pull_request) is waits
+    assert review.awaiting_author("org/repo", 1, "a" * 40, comments=1) is waits
 
     monkeypatch.setattr(review, "gh", FakeGitHub({"issues/1/comments?": [row, {"user": {"type": "User"}, "body": "done?"}]}))
-    pull_request["comments"] = 2
-    assert review.awaiting_author("org/repo", pull_request) is False  # a reply gets a new review
+    assert review.awaiting_author("org/repo", 1, "a" * 40, comments=2) is False  # a reply gets a new review
+
+    monkeypatch.delenv("REVIEWER_APP")
+    monkeypatch.setattr(review, "gh", FakeGitHub({"issues/1/comments?": [row]}))
+    assert review.awaiting_author("org/repo", 1, "a" * 40, comments=1) is False  # no identity, no hold
 
 
 def test_the_unapplied_repair_comment_stays_within_githubs_limit():
@@ -1091,15 +1095,23 @@ def test_sweep_starts_reviews_only_for_idle_undecided_prs(monkeypatch, github_en
     old, fresh = "2020-01-01T00:00:00Z", "2999-01-01T00:00:00Z"
 
     def pr(number, updated=old, draft=False):
-        return {"number": number, "draft": draft, "updated_at": updated,
+        return {"number": number, "draft": draft, "updated_at": updated, "head": {"sha": f"{number}" * 40},
                 "base": {"ref": "main", "repo": {"default_branch": "main"}}}
 
+    def held(number, login):  # newest comment: an uncommittable repair for this PR's current head
+        return [{"user": {"type": "Bot", "login": login}, "body": review.unapplied_marker(f"{number}" * 40)}]
+
+    monkeypatch.setenv("REVIEWER_APP", "final-quality")
     github = FakeGitHub({
+        "issues/8/comments?": held(8, "final-quality[bot]"),
+        "issues/9/comments?": held(9, "other-app[bot]"),  # another App cannot hold a review
+        "issues/comments": [], "/comments?": [],
+        "org/a/issues/": {"comments": 1},
         "installation/repositories": {"repositories": [{"full_name": "org/a", "archived": False},
                                                        {"full_name": "org/b", "archived": False}]},
         "org/b/actions/workflows/pr-review.yml": review.GitHubError("workflow", "HTTP 404"),
         "org/a/actions/workflows/pr-review.yml": {"id": 77},
-        "org/a/pulls": [pr(1), pr(2, draft=True), pr(3, updated=fresh), pr(4), pr(5), pr(6), pr(7)],
+        "org/a/pulls": [pr(1), pr(2, draft=True), pr(3, updated=fresh), pr(4), pr(5), pr(6), pr(7), pr(8), pr(9)],
         "status=in_progress": {"workflow_runs": [{"id": 70, "display_title": "Final quality review 4",
                                                   "created_at": fresh}]},
         "status=queued": {"workflow_runs": [{"id": 71, "display_title": "Final quality review 5", "created_at": old}]},
@@ -1116,10 +1128,11 @@ def test_sweep_starts_reviews_only_for_idle_undecided_prs(monkeypatch, github_en
     review.sweep("app-token")
 
     started = [call["payload"]["inputs"]["pr"] for call in github.calls if call["payload"]]
-    assert started == ["1", "5", "6"]  # 5's queued and 6's requested runs are hours old: cancelled and replaced
+    # 5's queued and 6's requested runs are hours old: cancelled and replaced; 8 waits for its author
+    assert started == ["1", "5", "6", "9"]
     assert {call["args"][-1] for call in github.calls} >= {"repos/org/a/actions/runs/71/cancel",
                                                           "repos/org/a/actions/runs/72/cancel"}
-    assert "Started 3 review(s) across 2 repositories." in github_env.read_text()
+    assert "Started 4 review(s) across 2 repositories." in github_env.read_text()
 
 
 def test_an_unreadable_repository_fails_the_sweep_after_the_others_are_swept(monkeypatch, github_env):
@@ -1130,7 +1143,7 @@ def test_an_unreadable_repository_fails_the_sweep_after_the_others_are_swept(mon
         "org/denied/actions/workflows/pr-review.yml": review.GitHubError("workflow", "HTTP 403: rate limit exceeded"),
         "org/none/actions/workflows/pr-review.yml": review.GitHubError("workflow", "HTTP 404: Not Found"),
         "org/ok/actions/workflows/pr-review.yml": {"id": 77},
-        "org/ok/pulls": [{"number": 1, "draft": False, "updated_at": old,
+        "org/ok/pulls": [{"number": 1, "draft": False, "updated_at": old, "head": {"sha": "a" * 40},
                           "base": {"ref": "main", "repo": {"default_branch": "main"}}}],
         "status=": {"workflow_runs": []},
         "dispatches": {},

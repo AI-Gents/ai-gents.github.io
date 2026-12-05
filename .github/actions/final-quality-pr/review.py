@@ -395,12 +395,12 @@ def decision_rules(pr, status, repo, number, head_commit_message, trusted=None):
     return blocked
 
 
-def newest(path, total, count=10):
+def newest(path, total, count=10, token=None):
     """The newest `count` items of an oldest-first, 100-per-page GitHub listing of `total` items."""
     last = max(1, -(-total // 100))
-    rows = gh("api", f"{path}?per_page=100&page={last}")
+    rows = gh("api", f"{path}?per_page=100&page={last}", token=token)
     if len(rows) < count and last > 1:
-        rows = gh("api", f"{path}?per_page=100&page={last - 1}") + rows
+        rows = gh("api", f"{path}?per_page=100&page={last - 1}", token=token) + rows
     return rows[-count:]
 
 
@@ -456,7 +456,7 @@ def snapshot(repo, number):
                           "the review starts again when they complete."}
 
     head = pr["head"]["sha"]
-    if awaiting_author(repo, pr):
+    if awaiting_author(repo, number, head, pr.get("comments", 0)):
         return {"reason": "The repair decided for this head could not be committed and is posted on the PR; "
                           "it is reviewed again after a push or a new comment."}
     compare = gh("api", f"repos/{repo}/compare/{pr['base']['sha']}...{head}?per_page=1")
@@ -905,16 +905,21 @@ def unapplied_marker(head):
     return f"<!-- final-quality-unapplied-repair {head} -->"
 
 
-def awaiting_author(repo, pr):
-    """True when the newest comment is this reviewer's uncommittable repair for the current head:
-    deciding again on the same evidence would only repeat it, so a review waits for a push or a reply."""
-    latest = newest(f"repos/{repo}/issues/{pr['number']}/comments", pr.get("comments", 0), count=1)
+def awaiting_author(repo, number, head, comments=None, token=None):
+    """True when the newest comment is this reviewer's uncommittable repair for `head`: deciding again
+    on the same evidence would only repeat it, so neither the sweep nor a review runs until a push or reply."""
+    app = os.environ.get("REVIEWER_APP", "")
+    if not app:
+        return False  # without this reviewer's identity no comment is trusted to hold reviews
+    if comments is None:
+        comments = gh("api", f"repos/{repo}/issues/{number}", token=token).get("comments", 0)
+    latest = newest(f"repos/{repo}/issues/{number}/comments", comments, count=1, token=token)
     if not latest:
         return False
-    row = latest[0]
-    # Only a GitHub App can post as a Bot, so a person cannot quote the marker to stop reviews.
-    return ((row.get("user") or {}).get("type") == "Bot" and bool(row.get("performed_via_github_app"))
-            and unapplied_marker(pr["head"]["sha"]) in (row.get("body") or ""))
+    user = latest[0].get("user") or {}
+    # Only this reviewer's App posts as `<slug>[bot]`; a person or another App quoting the marker holds nothing.
+    return (user.get("type") == "Bot" and user.get("login") == f"{app}[bot]"
+            and unapplied_marker(head) in (latest[0].get("body") or ""))
 
 
 def unapplied_repair_body(reason, edits, cause):
@@ -1094,6 +1099,8 @@ def sweep_repository(repo, token):
     for row in idle:
         if str(row["number"]) in active:
             continue
+        if awaiting_author(repo, row["number"], row["head"]["sha"], token=token):
+            continue  # its repair for this head is posted and waits for the author
         gh("api", "--method", "POST", f"repos/{repo}/actions/workflows/{workflow['id']}/dispatches", token=token,
            payload={"ref": default, "inputs": {"pr": str(row["number"]), "apply": "true"}})
         started += 1
