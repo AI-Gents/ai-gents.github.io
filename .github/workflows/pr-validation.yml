@@ -74,6 +74,8 @@ jobs:
           sys.path.insert(0, ".github/actions/final-quality-pr")
           from review import pr_state
 
+          # pr_state drops the running workflow's own checks; this step stands in for the reviewer's workflow.
+          os.environ["GITHUB_WORKFLOW_REF"] = f"{os.environ['GITHUB_REPOSITORY']}/.github/workflows/pr-review.yml@check"
           _, status = pr_state(os.environ["GITHUB_REPOSITORY"], os.environ["REVIEW_PR"])
           assert any(row["name"] == "PR validation" for row in status["checks"])
           PYTHON
