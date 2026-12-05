@@ -160,7 +160,7 @@ def main() -> None:
     args = parser.parse_args()
     changed = [line for line in sys.stdin.read().replace("\0", "\n").splitlines() if line]
     selected = select(Path(args.root).resolve(), changed, args.tests, args.run_all)
-    print("ALL" if selected is None else "\n".join(selected))
+    sys.stdout.write("ALL\n" if selected is None else "".join(f"{path}\n" for path in selected))
 
 
 if __name__ == "__main__":

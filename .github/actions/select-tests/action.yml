@@ -44,7 +44,7 @@ runs:
         if [[ "$(cat "$files")" == ALL ]]; then
           echo "A dependency, test configuration or CI file changed: running every test."
           echo "mode=all" >> "$GITHUB_OUTPUT"
-        elif [[ -s "$files" ]]; then
+        elif grep -q . "$files"; then
           echo "Test files this change can affect ($(wc -l < "$files")):"; cat "$files"
           echo "mode=some" >> "$GITHUB_OUTPUT"
         else
