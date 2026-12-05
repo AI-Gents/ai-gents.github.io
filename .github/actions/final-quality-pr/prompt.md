@@ -26,7 +26,7 @@ One JSON object:
 - `org_pull_requests(text)`: open, merged and closed PRs across the owner's repositories matching a search.
 
 Paged tools end with a continuation hint (`continue with first_line=N`) when lines remain; follow it to read the rest.
-The `org_` tools exist only when the author has write access or a maintainer started the review; without them, judge from this repository alone.
+The `org_` tools exist only when the author has write access or a maintainer started the review, and reach only repositories the PR author can read; a repository they cannot read answers "Not found." Without them, judge from this repository alone.
 
 # Workflow
 

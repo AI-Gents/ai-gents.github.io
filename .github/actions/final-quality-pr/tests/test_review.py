@@ -152,11 +152,11 @@ def test_only_a_trusted_pr_can_read_the_owners_other_repositories(monkeypatch, s
     if trusted:
         monkeypatch.setenv("ORG_READ_TOKEN", "owner-wide")
     monkeypatch.setattr(review, "repository_tools", lambda head, base, main: ["read_file"])
-    monkeypatch.setattr(review, "organization_tools", lambda repo, token: [f"org_read_file({token})"])
+    monkeypatch.setattr(review, "organization_tools", lambda repo, token, reader: [f"org_read_file({token}, {reader})"])
 
-    tools = review.review_tools(dict(saved, trusted=trusted))
+    tools = review.review_tools(dict(saved, trusted=trusted, author="dev"))
 
-    assert tools == (["read_file", "org_read_file(owner-wide)"] if trusted else ["read_file"])
+    assert tools == (["read_file", "org_read_file(owner-wide, dev)"] if trusted else ["read_file"])
 
 
 def test_snapshot_reports_whether_the_pr_is_trusted(monkeypatch, github_env, pull_request, status, writers):
@@ -170,6 +170,7 @@ def test_snapshot_reports_whether_the_pr_is_trusted(monkeypatch, github_env, pul
                                                   "comments": [], "commits": [], "pulls?state=open": []}))
 
     assert review.snapshot("org/repo", "1")["trusted"] is False
+    assert review.snapshot("org/repo", "1")["author"] == "outsider"
     pull_request["user"]["login"] = "dev"
     assert review.snapshot("org/repo", "1")["trusted"] is True
 
@@ -927,6 +928,7 @@ def test_organization_tools_read_companion_repositories_with_the_read_token(monk
     import base64
 
     github = FakeGitHub({
+        "collaborators/dev/permission": {"permission": "write"},
         "repos/org/backend/contents/api/queue.py": {
             "encoding": "base64", "content": base64.b64encode(b"def consume(row):\n    return row['website_queue']\n").decode()},
         "graphql": {"data": {"search": {"nodes": [
@@ -934,11 +936,42 @@ def test_organization_tools_read_companion_repositories_with_the_read_token(monk
              "repository": {"nameWithOwner": "org/backend"}}]}}},
     })
     monkeypatch.setattr(review, "gh", github)
-    read, pulls = review.organization_tools("org/infra", "read-token")
+    read, pulls = review.organization_tools("org/infra", "read-token", "dev")
 
     assert invoke(read, repository="backend", path="api/queue.py").splitlines()[1] == "2:     return row['website_queue']"
     assert invoke(pulls, text="website_queue") == "backend#444 MERGED Read website_queue"
-    assert github.calls[-1]["payload"]["variables"]["q"] == "org:org is:pr website_queue"
+    assert [c for c in github.calls if c["payload"]][-1]["payload"]["variables"]["q"] == "org:org is:pr website_queue"
     assert {call["token"] for call in github.calls} == {"read-token"}
     assert "another repository" in invoke(read, repository="infra", path="x.py")
     assert "another repository" in invoke(read, repository="../x", path="x.py")
+
+
+def test_other_repositories_are_limited_to_what_the_author_can_read(monkeypatch):
+    import base64
+    secret = {"encoding": "base64", "content": base64.b64encode(b"PRIVATE = 1\n").decode()}
+    github = FakeGitHub({
+        "repos/org/shared/collaborators/contractor/permission": {"permission": "read"},
+        "repos/org/private/collaborators/contractor/permission": review.GitHubError("gh", "HTTP 404: Not Found"),
+        "contents/": secret,
+        "graphql": {"data": {"search": {"nodes": [
+            {"number": 1, "title": "Shared", "state": "OPEN", "mergedAt": None, "repository": {"nameWithOwner": "org/shared"}},
+            {"number": 2, "title": "Private", "state": "OPEN", "mergedAt": None, "repository": {"nameWithOwner": "org/private"}}]}}},
+    })
+    monkeypatch.setattr(review, "gh", github)
+    read, pulls = review.organization_tools("org/repo", "owner-wide", "contractor")
+
+    assert invoke(read, repository="private", path="x.py") == "Not found."
+    assert "PRIVATE" in invoke(read, repository="shared", path="x.py")
+    assert invoke(pulls, text="anything") == "shared#1 OPEN Shared"
+    assert not any("repos/org/private/contents" in " ".join(c["args"]) for c in github.calls)
+
+
+def test_a_path_cannot_choose_another_ref(monkeypatch):
+    github = FakeGitHub({"permission": {"permission": "write"}, "contents/": review.GitHubError("gh", "HTTP 404")})
+    monkeypatch.setattr(review, "gh", github)
+    read, _ = review.organization_tools("org/repo", "owner-wide", "dev")
+
+    invoke(read, repository="backend", path="app.py?ref=unreviewed")
+
+    [url] = [c["args"][1] for c in github.calls if "contents/" in c["args"][1]]
+    assert url == "repos/org/backend/contents/app.py%3Fref%3Dunreviewed"

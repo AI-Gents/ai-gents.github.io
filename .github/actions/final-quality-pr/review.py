@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import time
+from urllib.parse import quote
 
 from repair import apply_edits, collect_edits, commit_repair, protected_path, repair_marker
 
@@ -459,7 +460,7 @@ def snapshot(repo, number):
     }
     # Keep PR text intact as JSON data without giving it native prompt delimiters.
     return {"head": head, "base": merge_base, "main": main, "state": fingerprint(repo, pr, status, context), "blocked": blocked,
-            "trusted": context["trusted"],
+            "trusted": context["trusted"], "author": (pr.get("user") or {}).get("login", ""),
             "evidence": compact(evidence).replace("<", "\\u003c")}
 
 
@@ -570,11 +571,27 @@ query($q: String!) {
 """
 
 
-def organization_tools(repo, token):
-    """Read-only access to the other repositories of the owner, for companion changes and consumers."""
+READERS = {"admin", "maintain", "write", "triage", "read"}
+
+
+def organization_tools(repo, token, reader):
+    """Read-only access to the owner's other repositories that the PR author can read, for companion changes and
+    consumers. The token reaches every installed repository, but the model's reason is published on the PR, so
+    disclosure is bounded by the author's own access, checked per repository."""
     from agents import function_tool
 
     owner = repo.split("/")[0]
+    access = {}
+
+    def readable(name):
+        if name not in access:
+            try:
+                access[name] = bool(reader) and not reader.endswith("[bot]") and gh(
+                    "api", f"repos/{owner}/{name}/collaborators/{reader}/permission",
+                    token=token, attempts=2)["permission"] in READERS
+            except (GitHubError, KeyError, TypeError):
+                access[name] = False  # unknown access is no access
+        return access[name]
 
     def other_repository(name):
         return re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name or "") and f"{owner}/{name}" != repo
@@ -584,8 +601,12 @@ def organization_tools(repo, token):
         clean = safe_path(path)
         if not other_repository(repository) or clean is None or not 1 <= first_line <= 200_000:
             return "Supply another repository name (without owner), a relative path and a positive line."
+        if not readable(repository):
+            return "Not found."  # the same answer as a missing repository, so access reveals nothing
         try:
-            item = gh("api", f"repos/{owner}/{repository}/contents/{clean}", token=token, attempts=2)
+            # Encoded, so a `?` or `#` in the path cannot add query parameters such as another ref.
+            item = gh("api", f"repos/{owner}/{repository}/contents/{quote(str(clean), safe='/')}",
+                      token=token, attempts=2)
         except GitHubError as exc:
             return "Not found." if "404" in exc.output else "The file is unavailable."
         if isinstance(item, list):
@@ -598,7 +619,7 @@ def organization_tools(repo, token):
         return page(contents.splitlines(keepends=True), first_line, 150, "lines")
 
     def org_pull_requests(text: str) -> str:
-        """Search pull requests (open, merged and closed) across all repositories of the owner; up to 15 results."""
+        """Search pull requests (open, merged and closed) across the owner's repositories you can read; up to 15 results."""
         if not 0 < len(text) <= 200:
             return "Supply 1-200 characters of search text."
         query = f"org:{owner} is:pr {text.replace(chr(34), ' ')}"
@@ -609,7 +630,7 @@ def organization_tools(repo, token):
             return "The search is unavailable."
         rows = [f"{row['repository']['nameWithOwner'].split('/')[1]}#{row['number']} "
                 f"{'MERGED' if row.get('mergedAt') else row['state']} {row['title'][:160]}"
-                for row in nodes if row]
+                for row in nodes if row and readable(row["repository"]["nameWithOwner"].split("/")[1])]
         return "\n".join(rows) or "No match."
 
     return [function_tool(org_read_file), function_tool(org_pull_requests)]
@@ -664,7 +685,7 @@ def review_tools(saved):
         raise RuntimeError("No read token for the owner's other repositories; refusing to decide without them.")
     tools = repository_tools(saved["head"], saved["base"], saved.get("main"))
     if saved.get("trusted"):
-        tools += organization_tools(os.environ["GITHUB_REPOSITORY"], org_token)
+        tools += organization_tools(os.environ["GITHUB_REPOSITORY"], org_token, saved.get("author", ""))
     return tools
 
 
