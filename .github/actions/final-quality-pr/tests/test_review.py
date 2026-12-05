@@ -125,6 +125,21 @@ def test_review_refuses_to_decide_without_the_owner_read_token(monkeypatch):
         review.decide({"head": "a" * 40, "base": "b" * 40, "evidence": "{}", "blocked": {}})
 
 
+def test_the_owner_read_token_is_gone_before_third_party_code_loads(monkeypatch):
+    monkeypatch.setenv("ORG_READ_TOKEN", "owner-wide")
+    seen = {}
+
+    def third_party_import(head, base, main):
+        seen["token"] = review.os.environ.get("ORG_READ_TOKEN")
+        raise KeyboardInterrupt  # stop before a model runs
+
+    monkeypatch.setattr(review, "repository_tools", third_party_import)
+    with pytest.raises(KeyboardInterrupt):
+        review.decide({"head": "a" * 40, "base": "b" * 40, "evidence": "{}", "blocked": {}})
+
+    assert seen == {"token": None}
+
+
 def test_every_failed_check_gets_a_log_tail_within_one_budget(monkeypatch, status):
     status["checks"] = [check(f"job {n}", "FAILURE", job=n) for n in range(1, 41)]
     log = ("\n".join(f"step {n}" for n in range(5000)) + "\nFAILED: the real cause\nPost job cleanup.\n"
@@ -601,7 +616,7 @@ def test_snapshot_waits_for_the_first_check_and_only_a_dispatched_review_judges_
 
 
 @pytest.mark.parametrize("change", ["main", "body", "review", "check removed", "comment", "inline comment",
-                                    "comment edited", "author lost write access"])
+                                    "comment edited", "author lost write access", "check rerun with the same result"])
 def test_anything_judged_that_changed_during_the_review_starts_a_new_review(
         monkeypatch, github_env, pull_request, status, writers, thread, change):
     reviewed = entry(pull_request, "merge", status=status)
@@ -615,6 +630,8 @@ def test_anything_judged_that_changed_during_the_review_starts_a_new_review(
         thread["comments" if change == "comment" else "inline"].append({"id": 8, "updated_at": "2026-01-02T00:00:00Z", "user": {"login": "maintainer"}, "body": "One more."})
     elif change == "comment edited":
         thread["comments"][0] = dict(thread["comments"][0], updated_at="2026-01-02T00:00:00Z", body="Wrong table.")
+    elif change == "check rerun with the same result":
+        status["checks"] = [dict(row, job=99, since="2026-01-02T00:00:00Z") for row in status["checks"]]
     elif change == "review":
         status["reviews"] = [{"state": "CHANGES_REQUESTED", "body": "Wrong table."}]
     else:

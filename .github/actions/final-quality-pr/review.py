@@ -307,7 +307,9 @@ def fingerprint(repo, pr, status, context=None):
         "title": pr["title"], "body": pr["body"] or "", "draft": pr["draft"], "base": pr["base"]["ref"],
         "main": pr["base"]["sha"], "mergeable": status["mergeable"],
         "discussion": [[row.get("id"), row.get("updated_at")] for row in comments + inline],
-        "checks": sorted(f"{row['name']}: {row['state']}" for row in status["checks"]),
+        # Each check's run identity and attempt time, so a rerun that ends the same way is new evidence.
+        "checks": sorted(f"{row['name']}: {row['state']} {row.get('job')} {row.get('since')}"
+                         for row in status["checks"]),
         "reviews": status["reviews"]}).encode()).hexdigest()[:16]
 
 
@@ -640,10 +642,11 @@ def decide(saved, model=run_model):
     text = f"{CACHE_BREAKPOINT}\nReview this pull request.\n{saved['evidence']}"
     tools = []
     if model is run_model:
-        tools = repository_tools(saved["head"], saved["base"], saved.get("main"))
+        # Taken out of the environment before any installed third-party code is imported.
         org_token = os.environ.pop("ORG_READ_TOKEN", "")
         if not org_token:
             raise RuntimeError("No read token for the owner's other repositories; refusing to decide without them.")
+        tools = repository_tools(saved["head"], saved["base"], saved.get("main"))
         tools += organization_tools(os.environ["GITHUB_REPOSITORY"], org_token)
     problem = ""
     for attempt in range(DECISION_ATTEMPTS):
