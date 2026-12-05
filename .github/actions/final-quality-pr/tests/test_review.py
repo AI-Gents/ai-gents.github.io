@@ -117,15 +117,20 @@ def test_every_check_page_is_read(monkeypatch, pull_request):
     assert [row["name"] for row in status["checks"] if row["state"] == "FAILURE"] == ["job 130"]
 
 
-def test_review_refuses_to_decide_without_the_owner_read_token(monkeypatch):
+@pytest.fixture
+def saved():
+    return {"head": "a" * 40, "base": "b" * 40, "evidence": "{}", "blocked": {}, "trusted": True}
+
+
+def test_review_refuses_to_decide_without_the_owner_read_token(monkeypatch, saved):
     monkeypatch.delenv("ORG_READ_TOKEN", raising=False)
     monkeypatch.setattr(review, "repository_tools", lambda head, base, main: [])
 
     with pytest.raises(RuntimeError, match="other repositories"):
-        review.decide({"head": "a" * 40, "base": "b" * 40, "evidence": "{}", "blocked": {}})
+        review.decide(saved)
 
 
-def test_the_owner_read_token_is_gone_before_third_party_code_loads(monkeypatch):
+def test_the_owner_read_token_is_gone_before_third_party_code_loads(monkeypatch, saved):
     monkeypatch.setenv("ORG_READ_TOKEN", "owner-wide")
     seen = {}
 
@@ -135,9 +140,38 @@ def test_the_owner_read_token_is_gone_before_third_party_code_loads(monkeypatch)
 
     monkeypatch.setattr(review, "repository_tools", third_party_import)
     with pytest.raises(KeyboardInterrupt):
-        review.decide({"head": "a" * 40, "base": "b" * 40, "evidence": "{}", "blocked": {}})
+        review.decide(saved)
 
     assert seen == {"token": None}
+
+
+@pytest.mark.parametrize("trusted", [True, False])
+def test_only_a_trusted_pr_can_read_the_owners_other_repositories(monkeypatch, saved, trusted):
+    monkeypatch.setenv("GITHUB_REPOSITORY", "org/repo")
+    monkeypatch.delenv("ORG_READ_TOKEN", raising=False)
+    if trusted:
+        monkeypatch.setenv("ORG_READ_TOKEN", "owner-wide")
+    monkeypatch.setattr(review, "repository_tools", lambda head, base, main: ["read_file"])
+    monkeypatch.setattr(review, "organization_tools", lambda repo, token: [f"org_read_file({token})"])
+
+    tools = review.review_tools(dict(saved, trusted=trusted))
+
+    assert tools == (["read_file", "org_read_file(owner-wide)"] if trusted else ["read_file"])
+
+
+def test_snapshot_reports_whether_the_pr_is_trusted(monkeypatch, github_env, pull_request, status, writers):
+    pull_request["user"]["login"] = "outsider"
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_target")
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+    monkeypatch.setattr(review, "rerun_flaky", lambda *_: [])
+    monkeypatch.setattr(review, "fetch_revisions", lambda *_: None)
+    monkeypatch.setattr(review, "git", lambda *_a, **_k: "")
+    monkeypatch.setattr(review, "gh", FakeGitHub({"compare": {"merge_base_commit": {"sha": "b" * 40}},
+                                                  "comments": [], "commits": [], "pulls?state=open": []}))
+
+    assert review.snapshot("org/repo", "1")["trusted"] is False
+    pull_request["user"]["login"] = "dev"
+    assert review.snapshot("org/repo", "1")["trusted"] is True
 
 
 def test_every_failed_check_gets_a_log_tail_within_one_budget(monkeypatch, status):

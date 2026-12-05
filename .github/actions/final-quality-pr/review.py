@@ -451,6 +451,7 @@ def snapshot(repo, number):
     }
     # Keep PR text intact as JSON data without giving it native prompt delimiters.
     return {"head": head, "base": merge_base, "main": main, "state": fingerprint(repo, pr, status, context), "blocked": blocked,
+            "trusted": context["trusted"],
             "evidence": compact(evidence).replace("<", "\\u003c")}
 
 
@@ -645,16 +646,23 @@ def run_model(text, tools, attempt):
     return json.loads(result.output)
 
 
+def review_tools(saved):
+    """The model's read-only tools; other repositories of the owner only for a trusted PR."""
+    # Taken out of the environment before any installed third-party code is imported.
+    org_token = os.environ.pop("ORG_READ_TOKEN", "")
+    # An outside author could otherwise steer the model into quoting private repositories in the public close
+    # reason; an untrusted PR cannot be merged on this evidence anyway.
+    if saved.get("trusted") and not org_token:
+        raise RuntimeError("No read token for the owner's other repositories; refusing to decide without them.")
+    tools = repository_tools(saved["head"], saved["base"], saved.get("main"))
+    if saved.get("trusted"):
+        tools += organization_tools(os.environ["GITHUB_REPOSITORY"], org_token)
+    return tools
+
+
 def decide(saved, model=run_model):
     text = f"{CACHE_BREAKPOINT}\nReview this pull request.\n{saved['evidence']}"
-    tools = []
-    if model is run_model:
-        # Taken out of the environment before any installed third-party code is imported.
-        org_token = os.environ.pop("ORG_READ_TOKEN", "")
-        if not org_token:
-            raise RuntimeError("No read token for the owner's other repositories; refusing to decide without them.")
-        tools = repository_tools(saved["head"], saved["base"], saved.get("main"))
-        tools += organization_tools(os.environ["GITHUB_REPOSITORY"], org_token)
+    tools = review_tools(saved) if model is run_model else []
     problem = ""
     for attempt in range(DECISION_ATTEMPTS):
         prompt = text if not problem else (
@@ -874,6 +882,7 @@ def main():
             summary(f"PR #{number}: {saved['reason']}")
             return
         state_file.write_text(compact(saved))
+        action_output("trusted", "true" if saved["trusted"] else "false")
         action_output("pr", number)
     elif mode == "publish":
         entry = json.loads(os.environ["REVIEW_DECISION"])
