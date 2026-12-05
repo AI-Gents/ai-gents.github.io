@@ -58,7 +58,7 @@ def writers(monkeypatch):
 
 def entry(pull_request, action, edits=(), status=None):
     status = status or {"checks": [check("PR validation")], "mergeable": "MERGEABLE", "reviews": []}
-    return {"head": pull_request["head"]["sha"], "state": review.fingerprint(pull_request, status),
+    return {"head": pull_request["head"]["sha"], "state": review.fingerprint("org/repo", pull_request, status),
             "decision": {"action": action, "reason": "Verified in parser.py.", "edits": list(edits)}}
 
 
@@ -145,6 +145,18 @@ def test_a_long_description_is_kept_whole_up_to_the_bound_and_says_when_cut():
     assert review.bounded_description("x" * 20_000) == "x" * 20_000
     cut = review.bounded_description("y" * (review.MAX_DESCRIPTION + 5))
     assert cut.endswith(f"first {review.MAX_DESCRIPTION} shown.]") and cut.count("y") == review.MAX_DESCRIPTION
+
+
+def test_a_ci_completion_for_an_older_head_does_not_review_the_new_head(monkeypatch, tmp_path, pull_request, status):
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"workflow_run": {"head_sha": "0" * 40}}))
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_run")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setattr(review, "pr_state", lambda *_: (pull_request, status))
+
+    saved = review.snapshot("org/repo", "1")
+
+    assert "evidence" not in saved and "older head" in saved["reason"]
 
 
 def test_snapshot_defers_while_checks_run(monkeypatch, pull_request, status):
@@ -374,17 +386,20 @@ def test_snapshot_waits_for_the_first_check_and_only_a_dispatched_review_judges_
 
     saved = review.snapshot("org/repo", "1")
 
-    assert "merge" in saved["blocked"] and saved["state"] == review.fingerprint(pull_request, status)
+    assert "merge" in saved["blocked"] and saved["state"] == review.fingerprint("org/repo", pull_request, status)
 
 
-@pytest.mark.parametrize("change", ["main", "body", "review", "check removed", "comment", "inline comment"])
+@pytest.mark.parametrize("change", ["main", "body", "review", "check removed", "comment", "inline comment",
+                                    "author lost write access"])
 def test_anything_judged_that_changed_during_the_review_starts_a_new_review(
-        monkeypatch, github_env, pull_request, status, change):
+        monkeypatch, github_env, pull_request, status, writers, change):
     reviewed = entry(pull_request, "merge", status=status)
     if change == "main":
         pull_request["base"]["sha"] = "c" * 40
     elif change == "body":
         pull_request["body"] = "Why, edited."
+    elif change == "author lost write access":
+        writers.discard("dev")
     elif change in ("comment", "inline comment"):
         pull_request["comments" if change == "comment" else "review_comments"] = 1
     elif change == "review":

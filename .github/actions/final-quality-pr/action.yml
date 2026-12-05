@@ -98,6 +98,8 @@ runs:
         client-id: ${{ inputs.app-client-id }}
         private-key: ${{ inputs.app-private-key }}
         owner: ${{ github.repository_owner }}
+        permission-actions: write
+        permission-pull-requests: read
     - name: Start reviews for idle pull requests
       if: inputs.phase == 'sweep'
       shell: bash

@@ -238,12 +238,20 @@ def can_write(repo, login):
         raise
 
 
-def fingerprint(pr, status):
+def merge_trusted(repo, pr):
+    """The author has write access, or a person with write access started this review."""
+    actor = os.environ.get("GITHUB_ACTOR", "")
+    started_by_writer = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and can_write(repo, actor)
+    return started_by_writer or can_write(repo, (pr.get("user") or {}).get("login", ""))
+
+
+def fingerprint(repo, pr, status):
     """Everything a decision was judged on that can change without a new head commit."""
-    return hashlib.sha256(compact({
+    return hashlib.sha256(compact({"trusted": merge_trusted(repo, pr),
         "title": pr["title"], "body": pr["body"] or "", "draft": pr["draft"], "base": pr["base"]["ref"],
         "main": pr["base"]["sha"], "mergeable": status["mergeable"],
-        "discussion": [pr.get("comments", 0), pr.get("review_comments", 0)], "checks": sorted(f"{row['name']}: {row['state']}" for row in status["checks"]),
+        "discussion": [pr.get("comments", 0), pr.get("review_comments", 0)],
+        "checks": sorted(f"{row['name']}: {row['state']}" for row in status["checks"]),
         "reviews": status["reviews"]}).encode()).hexdigest()[:16]
 
 
@@ -259,9 +267,7 @@ def decision_rules(pr, status, repo, number, head_commit_message):
         blocked["merge"] = "GitHub has not computed whether the branch merges cleanly"
     elif not status["checks"]:
         blocked["merge"] = "no check ran on this head; a new commit (a repair) runs them"
-    actor = os.environ.get("GITHUB_ACTOR", "")
-    maintainer_started = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and can_write(repo, actor)
-    if "merge" not in blocked and not (can_write(repo, (pr.get("user") or {}).get("login", "")) or maintainer_started):
+    if "merge" not in blocked and not merge_trusted(repo, pr):
         blocked["merge"] = ("the author has no write access; a maintainer can start a review "
                             "from the Actions tab to allow merging")
     head_repo = pr["head"]["repo"]
@@ -289,6 +295,13 @@ def bounded_description(body):
     return body[:MAX_DESCRIPTION] + f"\n[Description truncated: {len(body)} characters, first {MAX_DESCRIPTION} shown.]"
 
 
+def event_head():
+    """The commit a CI completion (workflow_run) is about; None for other triggers."""
+    if os.environ.get("GITHUB_EVENT_NAME") != "workflow_run":
+        return None
+    return (json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text()).get("workflow_run") or {}).get("head_sha")
+
+
 def snapshot(repo, number):
     deadline = time.monotonic() + CHECK_WAIT
     while True:
@@ -299,6 +312,8 @@ def snapshot(repo, number):
             return {"reason": "The PR is a draft; it is reviewed when marked ready."}
         if pr["base"]["ref"] != pr["base"]["repo"]["default_branch"]:
             return {"reason": "The PR does not target the default branch."}
+        if event_head() not in (None, pr["head"]["sha"]):
+            return {"reason": "This CI run is for an older head; the new head's own CI starts its review."}
         waiting = (pending_checks(status) or (["mergeability"] if status["mergeable"] == "UNKNOWN" else [])
                    or ([] if status["checks"] else ["the first check"]))
         if not waiting or time.monotonic() >= deadline:
@@ -364,7 +379,7 @@ def snapshot(repo, number):
                            if row["number"] != int(number)],
     }
     # Keep PR text intact as JSON data without giving it native prompt delimiters.
-    return {"head": head, "base": merge_base, "state": fingerprint(pr, status), "blocked": blocked,
+    return {"head": head, "base": merge_base, "state": fingerprint(repo, pr, status), "blocked": blocked,
             "evidence": compact(evidence).replace("<", "\\u003c")}
 
 
@@ -603,7 +618,7 @@ def publish(repo, number, entry, apply):
     if pr["draft"] or pr["base"]["ref"] != pr["base"]["repo"]["default_branch"]:
         summary("Nothing applied: the PR became a draft or was retargeted during the review.")
         return
-    if fingerprint(pr, status) != entry["state"]:
+    if fingerprint(repo, pr, status) != entry["state"]:
         summary("Main, checks, reviews or the description changed after the review; reviewing again.")
         requeue(repo, number)
         return
